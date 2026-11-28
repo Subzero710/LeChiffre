@@ -33,6 +33,7 @@
 //! ### Configurable Agents
 //! - `random` - Random decision making with probability vectors
 //! - `equity` - Monte Carlo equity baseline with equity-driven bet sizing
+//! - `card_vision` - Equity decisions using the real opponent cards
 //!
 //! ## Examples
 //!
@@ -163,7 +164,9 @@ use std::sync::Arc;
 
 use super::generator::AgentGenerator;
 
-use crate::arena::agent::{AllInAgent, CallingAgent, EquityAgent, FoldingAgent, RandomAgent};
+use crate::arena::agent::{
+    AllInAgent, CallingAgent, CardVisionAgent, EquityAgent, FoldingAgent, RandomAgent,
+};
 use crate::arena::cfr::{
     BasicCFRActionGenerator, BudgetConfig, CFRAgentBuilder, CFRState, ConfigurableActionConfig,
     ConfigurableActionConfigError, ConfigurableActionGenerator, PreflopChartActionConfig,
@@ -282,6 +285,49 @@ pub enum AgentConfig {
         )]
         medium_bet_pot: f32,
         /// Large raise size as a fraction of the current pot.
+        #[serde(default = "default_equity_large_bet_pot")]
+        #[cfg_attr(
+            feature = "serde",
+            serde(deserialize_with = "crate::arena::serde_numbers::deserialize")
+        )]
+        large_bet_pot: f32,
+    },
+    /// Equity decisions with access to every player's dealt cards.
+    CardVision {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default = "default_equity_iterations")]
+        iterations: usize,
+        #[serde(default = "default_equity_small_edge")]
+        #[cfg_attr(
+            feature = "serde",
+            serde(deserialize_with = "crate::arena::serde_numbers::deserialize")
+        )]
+        small_edge: f32,
+        #[serde(default = "default_equity_medium_edge")]
+        #[cfg_attr(
+            feature = "serde",
+            serde(deserialize_with = "crate::arena::serde_numbers::deserialize")
+        )]
+        medium_edge: f32,
+        #[serde(default = "default_equity_large_edge")]
+        #[cfg_attr(
+            feature = "serde",
+            serde(deserialize_with = "crate::arena::serde_numbers::deserialize")
+        )]
+        large_edge: f32,
+        #[serde(default = "default_equity_small_bet_pot")]
+        #[cfg_attr(
+            feature = "serde",
+            serde(deserialize_with = "crate::arena::serde_numbers::deserialize")
+        )]
+        small_bet_pot: f32,
+        #[serde(default = "default_equity_medium_bet_pot")]
+        #[cfg_attr(
+            feature = "serde",
+            serde(deserialize_with = "crate::arena::serde_numbers::deserialize")
+        )]
+        medium_bet_pot: f32,
         #[serde(default = "default_equity_large_bet_pot")]
         #[cfg_attr(
             feature = "serde",
@@ -622,6 +668,16 @@ impl AgentConfig {
                 medium_bet_pot,
                 large_bet_pot,
                 ..
+            }
+            | AgentConfig::CardVision {
+                iterations,
+                small_edge,
+                medium_edge,
+                large_edge,
+                small_bet_pot,
+                medium_bet_pot,
+                large_bet_pot,
+                ..
             } => {
                 if *iterations == 0 {
                     return Err(AgentConfigError::InvalidEquityIterations);
@@ -774,7 +830,7 @@ impl ConfigAgentBuilder {
     /// Set an RNG seed for the agent.
     ///
     /// When set, `RandomAgent` uses a deterministic RNG seeded from this value
-    /// instead of system entropy. Equity/CFR simulations use their own RNG paths
+    /// instead of system entropy. Equity/CardVision/CFR use their own RNG paths
     /// and ignore this seed.
     pub fn rng_seed(mut self, seed: u64) -> Self {
         self.rng_seed = Some(seed);
@@ -871,16 +927,39 @@ impl ConfigAgentBuilder {
                 small_bet_pot,
                 medium_bet_pot,
                 large_bet_pot,
-            } => Box::new(EquityAgent::new(
-                resolve_agent_name(name, "EquityAgent", player_idx),
-                *iterations,
-                *small_edge,
-                *medium_edge,
-                *large_edge,
-                *small_bet_pot,
-                *medium_bet_pot,
-                *large_bet_pot,
-            )),
+            }
+            | AgentConfig::CardVision {
+                name,
+                iterations,
+                small_edge,
+                medium_edge,
+                large_edge,
+                small_bet_pot,
+                medium_bet_pot,
+                large_bet_pot,
+            } => {
+                let card_vision = matches!(&self.config, AgentConfig::CardVision { .. });
+                let kind = if card_vision {
+                    "card_vision"
+                } else {
+                    "EquityAgent"
+                };
+                let policy = EquityAgent::new(
+                    resolve_agent_name(name, kind, player_idx),
+                    *iterations,
+                    *small_edge,
+                    *medium_edge,
+                    *large_edge,
+                    *small_bet_pot,
+                    *medium_bet_pot,
+                    *large_bet_pot,
+                );
+                if card_vision {
+                    Box::new(CardVisionAgent::new(policy))
+                } else {
+                    Box::new(policy)
+                }
+            }
             AgentConfig::CfrBasic {
                 name,
                 exploration,

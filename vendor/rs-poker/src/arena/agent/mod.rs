@@ -4,6 +4,7 @@
 //! Some basic agents are provided as a way of testing baseline value.
 mod all_in;
 mod calling;
+mod card_vision;
 mod clone;
 mod config;
 mod equity;
@@ -40,6 +41,7 @@ pub trait Agent: Send {
 
 pub use all_in::{AllInAgent, AllInAgentGenerator};
 pub use calling::{CallingAgent, CallingAgentGenerator};
+pub use card_vision::CardVisionAgent;
 pub use clone::{CloneAgent, CloneAgentGenerator};
 pub use config::ConfigAgentGenerator;
 pub use config::{AgentConfig, AgentConfigError, CfrExploration, ConfigAgentBuilder};

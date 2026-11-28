@@ -75,6 +75,7 @@ fn config_label(config: &AgentConfig, path: &std::path::Path) -> String {
         | AgentConfig::Folding { name, .. }
         | AgentConfig::Random { name, .. }
         | AgentConfig::Equity { name, .. }
+        | AgentConfig::CardVision { name, .. }
         | AgentConfig::CfrBasic { name, .. }
         | AgentConfig::CfrSimple { name, .. }
         | AgentConfig::CfrConfigurable { name, .. }
@@ -143,11 +144,11 @@ fn resolve_preflop_config(config: &AgentConfig) -> (PreflopChartConfig, bool, Op
                     .to_string(),
             ),
         ),
-        AgentConfig::Equity { .. } => (
+        AgentConfig::Equity { .. } | AgentConfig::CardVision { .. } => (
             PreflopChartConfig::with_single_position(PositionCharts::default()),
             true,
             Some(
-                "EquityAgent has no static preflop chart — actions are computed \
+                "Equity-based agents have no static preflop chart — actions are computed \
                  at runtime from Monte Carlo equity, equity edge, and pot-sized betting thresholds."
                     .to_string(),
             ),

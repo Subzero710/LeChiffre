@@ -204,7 +204,7 @@ impl EquityAgent {
         }
     }
 
-    fn action_for_equity(&self, game_state: &GameState, equity: f32) -> AgentAction {
+    pub(super) fn action_for_equity(&self, game_state: &GameState, equity: f32) -> AgentAction {
         let required_equity = self.required_equity(game_state);
         let call_cost = self.call_cost(game_state);
 
