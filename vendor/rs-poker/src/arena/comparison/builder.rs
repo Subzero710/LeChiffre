@@ -193,6 +193,7 @@ fn get_agent_name(config: &AgentConfig, fallback_name: &str) -> String {
         | AgentConfig::Folding { name, .. }
         | AgentConfig::Random { name, .. }
         | AgentConfig::Equity { name, .. }
+        | AgentConfig::CardVision { name, .. }
         | AgentConfig::CfrBasic { name, .. }
         | AgentConfig::CfrSimple { name, .. }
         | AgentConfig::CfrConfigurable { name, .. }

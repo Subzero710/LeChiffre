@@ -59,7 +59,7 @@ Pour utiliser `sudo` avec ces cibles, ajouter `COMPOSE="sudo docker compose"` à
 
 Le binaire **`rsp`**, issu de `vendor/rs-poker`, fournit notamment l'évaluation de mains, les simulations d'équité, les outils Hold'em et Omaha, et l'Arena multi-agents.
 
-Les configurations actuellement présentes dans [`agents/`](agents/) sont : **Calling**, **Folding**, **Random**, **Equity**, **CFR Basic** et **CFR Simple**.
+Les configurations actuellement présentes dans [`agents/`](agents/) sont : **Calling**, **Folding**, **Random**, **Equity**, **Card Vision**, **CFR Basic** et **CFR Simple**.
 
 Pour consulter l'aide des commandes Arena :
 
@@ -80,6 +80,16 @@ Le mode interactif de l'Arena peut afficher un tableau de bord dans le terminal.
 ![Tableau de bord TUI de l'Arena rs-poker](vendor/rs-poker/docs/arena_tui.png)
 
 Documentation détaillée du moteur : [README de rs-poker](vendor/rs-poker/README.md) et [gestion des jetons, rake, historiques et replay](vendor/rs-poker/docs/MONEY_AND_HISTORY.md).
+
+### Card Vision
+
+`agents/card_vision.json` est un agent pour comparer les autres car il triche. Il utilise les décisions d'Equity avec les cartes adverses visibles et simule uniquement les futures cartes communes ; à la river, le résultat est calculé directement.
+
+Ses tests s'exécutent directement dans `rs-poker` :
+
+```sh
+cargo test --locked --manifest-path vendor/rs-poker/Cargo.toml --test card_vision
+```
 
 ## NoRegrets
 
