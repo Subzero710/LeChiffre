@@ -945,6 +945,176 @@ impl HierarchicalTrainer {
         self.personalize(id, &train_history, history_hands, provider)
     }
 
+    /// Traverse the checkpoint cohort on exactly one partition. The visitor receives
+    /// only observed wagers. All decisions count toward coverage and duplicate checks.
+    fn visit_sizing_wagers<P: ExactLegalityProvider>(
+        &self,
+        dataset: &BehaviourParquetDataset,
+        partitions: &DatasetPartitions,
+        partition: SizingExportPartition,
+        provider: &mut P,
+        mut visit: impl FnMut(
+            u64,
+            u64,
+            u32,
+            &GeneratorObservation,
+            &LegalActionSpace,
+        ) -> Result<(), HierarchicalTrainingError>,
+    ) -> Result<(usize, usize), HierarchicalTrainingError> {
+        use crate::behavioural::ActionKind;
+        self.check_evaluation_dataset(dataset, partitions)?;
+        selected_subjects(dataset, &self.last_subjects)?;
+        let mut seen = HashSet::new();
+        let mut decisions = 0usize;
+        let mut wagers = 0usize;
+        for &id in &self.last_subjects {
+            let mut subject_count = 0usize;
+            for membership in &dataset.subjects[&id] {
+                let hand = &dataset.hands[membership.hand_slot];
+                let included = match partition {
+                    SizingExportPartition::Train => partitions.contains_train(hand.hand_index),
+                    SizingExportPartition::Validation => partitions
+                        .contains_evaluation(EvaluationPartition::Validation, hand.hand_index),
+                };
+                if !included {
+                    continue;
+                }
+                let observed = hand.materialize(membership.subject_position);
+                for row in subject_decisions(&observed) {
+                    let sequence = observed.sequence_indexes()[row];
+                    if !seen.insert((id, hand.hand_index, sequence)) {
+                        return Err(HierarchicalTrainingError::DuplicateQueryDecision {
+                            hand_index: hand.hand_index,
+                            subject_id: id,
+                            sequence_index: sequence,
+                        });
+                    }
+                    decisions = decisions
+                        .checked_add(1)
+                        .ok_or(HierarchicalTrainingError::CountOverflow)?;
+                    subject_count = subject_count
+                        .checked_add(1)
+                        .ok_or(HierarchicalTrainingError::CountOverflow)?;
+                    let observation = decode_decision(&observed, row)?;
+                    if !matches!(
+                        observation.observed.kind,
+                        ActionKind::Bet | ActionKind::Raise
+                    ) {
+                        continue;
+                    }
+                    let legal = lookup(provider, id, &observed, row)?;
+                    visit(id, hand.hand_index, sequence, &observation, &legal)?;
+                    wagers = wagers
+                        .checked_add(1)
+                        .ok_or(HierarchicalTrainingError::CountOverflow)?;
+                }
+            }
+            if subject_count == 0 {
+                return Err(HierarchicalTrainingError::InvalidSizingExport(format!(
+                    "subject {id} has no decisions in {partition:?}"
+                )));
+            }
+        }
+        if wagers == 0 {
+            return Err(HierarchicalTrainingError::InvalidSizingExport(
+                "no wagers in selected partition".into(),
+            ));
+        }
+        Ok((decisions, wagers))
+    }
+
+    /// Export Train observations, using the checkpoint solely to identify and
+    /// verify the cohort. No model inference or adaptation is performed.
+    pub fn write_sizing_reference_train<P: ExactLegalityProvider>(
+        &self,
+        dataset: &BehaviourParquetDataset,
+        partitions: &DatasetPartitions,
+        provider: &mut P,
+        output: &mut impl Write,
+    ) -> Result<(usize, usize), HierarchicalTrainingError> {
+        self.check_evaluation_dataset(dataset, partitions)?;
+        let header = json!({
+            "record": "header", "format": "lechiffre.sizing-reference-train.v1", "partition": "train",
+            "model_id": self.model_id()?, "subjects": self.training_subjects(),
+            "dataset_fingerprint": dataset.dataset_fingerprint(),
+            "manifest_fingerprint": partitions.manifest_fingerprint(),
+            "legality_fingerprint": dataset.legality_fingerprint()?,
+        });
+        writeln!(output, "{header}")?;
+        let (decisions, wagers) = self.visit_sizing_wagers(
+            dataset,
+            partitions,
+            SizingExportPartition::Train,
+            provider,
+            |id, hand_index, sequence, observation, legal| {
+                let mut value =
+                    NeuralBehaviourGenerator::sizing_reference_observation(observation, legal)?;
+                value["record"] = json!("wager");
+                value["subject"] = json!(id);
+                value["hand_index"] = json!(hand_index);
+                value["sequence_index"] = json!(sequence);
+                writeln!(output, "{value}")?;
+                Ok(())
+            },
+        )?;
+        let footer = json!({"record": "footer", "decisions": decisions, "wagers": wagers});
+        writeln!(output, "{footer}")?;
+        Ok((decisions, wagers))
+    }
+
+    /// Export Validation predictions at Z0 and an explicit positive Train history.
+    /// Shared parameters remain frozen; Test decisions are never scored.
+    pub fn write_sizing_validation<P: ExactLegalityProvider>(
+        &self,
+        dataset: &BehaviourParquetDataset,
+        partitions: &DatasetPartitions,
+        history: usize,
+        provider: &mut P,
+        output: &mut impl Write,
+    ) -> Result<(usize, usize), HierarchicalTrainingError> {
+        self.check_evaluation_dataset(dataset, partitions)?;
+        if history == 0 || self.momentary_epochs != 0 {
+            return Err(HierarchicalTrainingError::InvalidPhaseOrHistory);
+        }
+        let phase = if self.personalization_epochs == 0 {
+            "B"
+        } else {
+            "P"
+        };
+        let model_id = self.model_id()?;
+        let mut baselines = HashMap::new();
+        for id in selected_subjects(dataset, &self.last_subjects)? {
+            baselines.insert(
+                id,
+                self.evaluation_baseline(dataset, partitions, id, history, provider)?,
+            );
+        }
+        self.visit_sizing_wagers(
+            dataset,
+            partitions,
+            SizingExportPartition::Validation,
+            provider,
+            |id, hand_index, sequence, observation, legal| {
+                for (budget, profile) in [
+                    (0, self.blueprint.centre()),
+                    (history, baselines[&id].profile()),
+                ] {
+                    let mut value =
+                        self.generator
+                            .sizing_diagnostic_row(profile, observation, legal)?;
+                    value["phase"] = json!(phase);
+                    value["model_id"] = json!(&model_id);
+                    value["history"] = json!(budget);
+                    value["subject"] = json!(id);
+                    value["hand_index"] = json!(hand_index);
+                    value["sequence_index"] = json!(sequence);
+                    writeln!(output, "{value}")?;
+                }
+                Ok(())
+            },
+        )
+    }
+
     fn evaluate_reference<P: ExactLegalityProvider>(
         &self,
         dataset: &BehaviourParquetDataset,
@@ -1302,9 +1472,16 @@ fn collect_query<P: ExactLegalityProvider>(
     Ok(result)
 }
 
+#[derive(Debug, Clone, Copy)]
+enum SizingExportPartition {
+    Train,
+    Validation,
+}
+
 #[derive(Debug)]
 pub enum HierarchicalTrainingError {
     InvalidConfiguration,
+    InvalidSizingExport(String),
     InvalidPhaseOrHistory,
     TrainingPhaseCompleted,
     TrainingPartitionChanged,
@@ -1350,6 +1527,7 @@ pub enum HierarchicalTrainingError {
 impl fmt::Display for HierarchicalTrainingError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidSizingExport(message) => write!(f, "invalid sizing export: {message}"),
             Self::InvalidCheckpoint(message) => write!(f, "checkpoint rejected: {message}"),
             Self::CheckpointAlreadyExists(path) => {
                 write!(f, "checkpoint already exists: {}", path.display())
@@ -2229,6 +2407,89 @@ mod tests {
     }
 
     #[test]
+    fn sizing_exports_use_disjoint_partitions_and_preserve_model() {
+        let mut data = dataset();
+        // Fixture has six Train hands, one Validation hand and two Test hands.
+        // Make the Validation hand an observed Bet; leave the identity unchanged.
+        let categorical = data.hands[5].categorical_without_subject[0];
+        let continuous = data.hands[5].continuous[0];
+        data.hands[6].categorical_without_subject[0] = categorical;
+        data.hands[6].continuous[0] = continuous;
+        let partitions = DatasetPartitions::canonical_for_test(&data);
+        let episode = TrainingEpisodeConfig::new(3, 3).unwrap();
+        let mut trainer = trainer();
+        let mut provider = |_: u64,
+                            _: &crate::behavioural::HandId,
+                            _: u32|
+         -> Result<_, &'static str> { Ok(decision(600).1) };
+        trainer
+            .train_blueprint_epoch(&data, &[42], &partitions, episode, &mut provider)
+            .unwrap();
+        let model_id = trainer.model_id().unwrap();
+        let mut train = Vec::new();
+        assert_eq!(
+            trainer
+                .write_sizing_reference_train(&data, &partitions, &mut provider, &mut train)
+                .unwrap(),
+            (6, 3)
+        );
+        let train_rows = std::str::from_utf8(&train)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(train_rows.len(), 5);
+        assert_eq!(train_rows[0]["partition"], "train");
+        assert_eq!(train_rows[0]["model_id"], model_id.as_str());
+        assert_eq!(train_rows[4]["wagers"], 3);
+        for row in &train_rows[1..4] {
+            assert!(partitions.contains_train(row["hand_index"].as_u64().unwrap()));
+            assert_eq!(row["subject"], 42);
+        }
+        let mut validation = Vec::new();
+        assert!(
+            trainer
+                .write_sizing_validation(&data, &partitions, 0, &mut provider, &mut validation)
+                .is_err()
+        );
+        assert!(validation.is_empty());
+        assert_eq!(
+            trainer
+                .write_sizing_validation(&data, &partitions, 2, &mut provider, &mut validation)
+                .unwrap(),
+            (1, 1)
+        );
+        let rows = std::str::from_utf8(&validation)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 2);
+        for (row, history) in rows.iter().zip([0, 2]) {
+            assert_eq!(row["phase"], "B");
+            assert_eq!(row["history"], history);
+            assert_eq!(row["hand_index"], 6);
+            assert_eq!(row["model_id"], model_id.as_str());
+        }
+        assert_eq!(trainer.model_id().unwrap(), model_id);
+        assert_eq!(trainer.completed_epochs(), (1, 0, 0));
+        trainer
+            .train_personalization_epoch(&data, &[42], &partitions, episode, &mut provider)
+            .unwrap();
+        let mut personalized = Vec::new();
+        assert_eq!(
+            trainer
+                .write_sizing_validation(&data, &partitions, 2, &mut provider, &mut personalized)
+                .unwrap(),
+            (1, 1)
+        );
+        for line in std::str::from_utf8(&personalized).unwrap().lines() {
+            let row: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(row["phase"], "P");
+        }
+    }
+
+    #[test]
     fn checkpoint_resume_rejects_replaced_dataset() {
         let source = dataset();
         let partitions = DatasetPartitions::canonical_for_test(&source);
@@ -2275,92 +2536,5 @@ mod tests {
             ),
             Err(HierarchicalTrainingError::TrainingPartitionChanged)
         ));
-    }
-}
-
-// Explicit diagnostic: no training, no model save, no Test decisions.
-#[cfg(test)]
-mod sizing_diagnostic {
-    use super::*;
-    use crate::behavioural::ActionKind;
-
-    #[test]
-    #[ignore = "requires the real dataset, manifest, and two explicit V13 cubic NLL checkpoints"]
-    fn sizing_diagnostic_z32_g64() {
-        let env = |key: &str| std::env::var(key).expect(key);
-        let data = BehaviourParquetDataset::open(env("LECHIFFRE_DIAG_DATASET")).unwrap();
-        let partitions =
-            DatasetPartitions::read_manifest(&data, env("LECHIFFRE_DIAG_MANIFEST")).unwrap();
-        let mut provider = |_: u64, hand: &crate::behavioural::HandId, sequence: u32| {
-            data.exact_legal_actions(hand, sequence)
-                .map_err(|e| e.to_string())
-        };
-        let blueprint =
-            HierarchicalTrainer::load_checkpoint(env("LECHIFFRE_DIAG_BLUEPRINT")).unwrap();
-        let personalized =
-            HierarchicalTrainer::load_checkpoint(env("LECHIFFRE_DIAG_PERSONALIZATION")).unwrap();
-        let mut output = std::io::BufWriter::new(
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(env("LECHIFFRE_DIAG_OUTPUT"))
-                .unwrap(),
-        );
-        for (phase, trainer, epochs) in [
-            ("B", &blueprint, (25, 0, 0)),
-            ("P", &personalized, (25, 5, 0)),
-        ] {
-            trainer
-                .check_evaluation_dataset(&data, &partitions)
-                .unwrap();
-            assert_eq!(trainer.completed_epochs(), epochs);
-            assert_eq!(trainer.training_subjects(), &[3, 6, 8, 11, 13, 14]);
-            assert_eq!(trainer.generator.latent_config().dimension(), 32);
-            assert_eq!(trainer.generator.parameters().state.output_width(), 64);
-            let model_id = trainer.model_id().unwrap();
-            let mut n = 0;
-            let mut wagers = 0;
-            for &id in trainer.training_subjects() {
-                let baseline = trainer
-                    .evaluation_baseline(&data, &partitions, id, 100, &mut provider)
-                    .unwrap();
-                for membership in &data.subjects[&id] {
-                    let hand = &data.hands[membership.hand_slot];
-                    if !partitions
-                        .contains_evaluation(EvaluationPartition::Validation, hand.hand_index)
-                    {
-                        continue;
-                    }
-                    let observed = hand.materialize(membership.subject_position);
-                    for row in subject_decisions(&observed) {
-                        n += 1;
-                        let obs = decode_decision(&observed, row).unwrap();
-                        if !matches!(obs.observed.kind, ActionKind::Bet | ActionKind::Raise) {
-                            continue;
-                        }
-                        wagers += 1;
-                        let legal = lookup(&mut provider, id, &observed, row).unwrap();
-                        for (history, profile) in
-                            [(0, trainer.blueprint.centre()), (100, baseline.profile())]
-                        {
-                            let mut value = trainer
-                                .generator
-                                .sizing_diagnostic_row(profile, &obs, &legal)
-                                .unwrap();
-                            value["phase"] = json!(phase);
-                            value["model_id"] = json!(&model_id);
-                            value["history"] = json!(history);
-                            value["subject"] = json!(id);
-                            value["hand_index"] = json!(hand.hand_index);
-                            value["sequence_index"] = json!(observed.sequence_indexes()[row]);
-                            writeln!(output, "{value}").unwrap();
-                        }
-                    }
-                }
-            }
-            assert_eq!((n, wagers), (42_693, 6_656));
-            println!("sizing diagnostic {phase}: {model_id} {wagers} wagers");
-        }
-        output.flush().unwrap();
     }
 }

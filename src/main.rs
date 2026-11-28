@@ -984,6 +984,120 @@ fn benchmark_personalization(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Stage a JSONL export and publish it only after the complete operation succeeds.
+fn commit_new_jsonl<T>(
+    output: &std::path::Path,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<T, String>,
+) -> Result<T, String> {
+    use std::io::Write;
+    let filename = output
+        .file_name()
+        .ok_or("invalid JSONL output path")?
+        .to_string_lossy();
+    if output.exists() {
+        return Err(format!("output already exists: {}", output.display()));
+    }
+    let temporary = output.with_file_name(format!(".{filename}.{}.inprogress", std::process::id()));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|e| format!("cannot create {}: {e}", temporary.display()))?;
+    let mut writer = std::io::BufWriter::new(file);
+    let result: Result<T, String> = (|| {
+        let result = write(&mut writer)?;
+        writer.flush().map_err(|e| e.to_string())?;
+        writer.get_ref().sync_all().map_err(|e| e.to_string())?;
+        std::fs::hard_link(&temporary, output)
+            .map_err(|e| format!("cannot publish {}: {e}", output.display()))?;
+        Ok(result)
+    })();
+    drop(writer);
+    let removed = std::fs::remove_file(&temporary);
+    let result = result?;
+    removed.map_err(|e| format!("could not clean up {}: {e}", temporary.display()))?;
+    Ok(result)
+}
+
+fn export_sizing_reference_train(args: &[String]) -> Result<(), String> {
+    use lechiffre::datasets::behaviour_parquet_loader::HierarchicalTrainer;
+    if args.len() != 6 {
+        return Err("usage: --export-sizing-reference-train <checkpoint.json> <parquet-dir> <manifest.json> <new-output.jsonl>".into());
+    }
+    let trainer = HierarchicalTrainer::load_checkpoint(&args[2]).map_err(|e| e.to_string())?;
+    let dataset = BehaviourParquetDataset::open(&args[3]).map_err(|e| e.to_string())?;
+    let partitions = load_verified_partitions(&dataset, &args[4])?;
+    let (decisions, wagers) = commit_new_jsonl(std::path::Path::new(&args[5]), |output| {
+        trainer
+            .write_sizing_reference_train(
+                &dataset,
+                &partitions,
+                &mut replay_provider(&dataset),
+                output,
+            )
+            .map_err(|e| e.to_string())
+    })?;
+    println!("sizing reference Train: {decisions} decisions, {wagers} wagers");
+    Ok(())
+}
+
+fn export_sizing_diagnostic(args: &[String]) -> Result<(), String> {
+    use lechiffre::datasets::behaviour_parquet_loader::HierarchicalTrainer;
+    if args.len() != 8 {
+        return Err("usage: --export-sizing-diagnostic <blueprint.json> <personalized.json> <parquet-dir> <manifest.json> <positive-history> <new-output.jsonl>".into());
+    }
+    let history = args[6]
+        .parse::<usize>()
+        .map_err(|_| "history must be a positive integer")?;
+    if history == 0 {
+        return Err("history must be positive".into());
+    }
+    let blueprint = HierarchicalTrainer::load_checkpoint(&args[2]).map_err(|e| e.to_string())?;
+    let personalized = HierarchicalTrainer::load_checkpoint(&args[3]).map_err(|e| e.to_string())?;
+    let (b, bp, bm) = blueprint.completed_epochs();
+    let (p, pp, pm) = personalized.completed_epochs();
+    if b == 0
+        || bp != 0
+        || bm != 0
+        || p != b
+        || pp == 0
+        || pm != 0
+        || blueprint.training_subjects() != personalized.training_subjects()
+    {
+        return Err("expected Blueprint and Personalized checkpoints with the same Blueprint budget and cohort, before Momentary".into());
+    }
+    let dataset = BehaviourParquetDataset::open(&args[4]).map_err(|e| e.to_string())?;
+    let partitions = load_verified_partitions(&dataset, &args[5])?;
+    let (decisions, wagers) = commit_new_jsonl(std::path::Path::new(&args[7]), |output| {
+        let b = blueprint
+            .write_sizing_validation(
+                &dataset,
+                &partitions,
+                history,
+                &mut replay_provider(&dataset),
+                output,
+            )
+            .map_err(|e| e.to_string())?;
+        let p = personalized
+            .write_sizing_validation(
+                &dataset,
+                &partitions,
+                history,
+                &mut replay_provider(&dataset),
+                output,
+            )
+            .map_err(|e| e.to_string())?;
+        if b != p {
+            return Err("sizing diagnostic coverage differs between checkpoints".into());
+        }
+        Ok(b)
+    })?;
+    println!(
+        "sizing diagnostic Validation: {decisions} decisions, {wagers} wagers per configuration"
+    );
+    Ok(())
+}
+
 fn benchmark_hierarchical(args: &[String]) -> Result<(), String> {
     use lechiffre::datasets::behaviour_parquet_loader::{EvaluationPartition, HierarchicalTrainer};
     if args.len() != 7 {
@@ -1193,6 +1307,8 @@ async fn main() {
             "--evaluate-blueprint" => Some(evaluate_blueprint_cli(&args)),
             "--benchmark-personalization" => Some(benchmark_personalization(&args)),
             "--benchmark-behavioural" => Some(benchmark_hierarchical(&args)),
+            "--export-sizing-reference-train" => Some(export_sizing_reference_train(&args)),
+            "--export-sizing-diagnostic" => Some(export_sizing_diagnostic(&args)),
             "--select-best-behavioural" => Some(select_best_hierarchical(&args)),
             "--create-player-baseline" => Some(player_baseline_cli(&args, false)),
             "--advance-player-baseline" => Some(player_baseline_cli(&args, true)),
@@ -1391,6 +1507,62 @@ mod hierarchical_cli_tests {
             ]))
             .is_err()
         );
+    }
+
+    #[test]
+    fn sizing_cli_requires_explicit_arguments() {
+        let argv = |values: &[&str]| values.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(
+            export_sizing_reference_train(&argv(&["lechiffre", "--export-sizing-reference-train"]))
+                .is_err()
+        );
+        assert!(
+            export_sizing_diagnostic(&argv(&[
+                "lechiffre",
+                "--export-sizing-diagnostic",
+                "b",
+                "p",
+                "data",
+                "manifest",
+                "0",
+                "out"
+            ]))
+            .is_err()
+        );
+        assert!(
+            export_sizing_diagnostic(&argv(&[
+                "lechiffre",
+                "--export-sizing-diagnostic",
+                "b",
+                "p",
+                "data",
+                "manifest",
+                "1"
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn sizing_jsonl_never_publishes_failed_or_replaces_existing_output() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!(
+            "lechiffre-sizing-export-{}.jsonl",
+            std::process::id()
+        ));
+        let failed = commit_new_jsonl(&path, |writer| -> Result<(), String> {
+            writeln!(writer, "partial").map_err(|e| e.to_string())?;
+            Err("synthetic failure".into())
+        });
+        assert!(failed.is_err());
+        assert!(!path.exists());
+        commit_new_jsonl(&path, |writer| {
+            writeln!(writer, "{{}}").map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert!(commit_new_jsonl(&path, |_| Ok(())).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}\n");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

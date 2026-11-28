@@ -2465,9 +2465,39 @@ impl fmt::Display for GeneratorError {
 }
 impl std::error::Error for GeneratorError {}
 
-// Validation-only exact sizing diagnostics; never used by training.
-#[cfg(test)]
+// Exact sizing diagnostics; never used by training.
 impl NeuralBehaviourGenerator {
+    /// Extract the observed wager on the exact legal grid without model inference.
+    pub(crate) fn sizing_reference_observation(
+        observation: &GeneratorObservation,
+        legal: &LegalActionSpace,
+    ) -> Result<Value, GeneratorError> {
+        let (stack, _) = observation.validated_facts(*legal)?;
+        let kind = observation.observed.kind;
+        let bounds = legal
+            .bounds(kind)
+            .ok_or(GeneratorError::IllegalObservedAction)?;
+        let sizing = observation
+            .observed
+            .sizing
+            .ok_or(GeneratorError::InvalidObservedWager)?;
+        let actual = bounds.index(stack * sizing.amount_over_stack_before)?;
+        let grid = BbSizingGrid::new(bounds)?;
+        Ok(json!({
+            "street": format!("{:?}", observation.street),
+            "action": format!("{:?}", kind),
+            "actual_chips": bounds.chips(actual),
+            "chip_unit": bounds.chip_unit,
+            "big_blind_chips": bounds.big_blind_chips,
+            "min_chips": bounds.min_added_chips,
+            "max_chips": bounds.max_added_chips,
+            "observed_allin": actual == grid.ticks,
+            "bb_ordinary_bins": grid.count,
+            "actual_bb_bin": (actual < grid.ticks).then(|| BbSizingGrid::bin(bounds, actual).to_string()),
+            "sizing_measure": "bb_nearest_0.1_cubic_spline_plus_allin_atom",
+        }))
+    }
+
     pub(crate) fn sizing_diagnostic_row(
         &self,
         profile: &BehaviourProfile,
@@ -3445,6 +3475,11 @@ mod tests {
                 .unwrap()
                 .0;
             let diag = g.sizing_diagnostic_row(&profile(), &obs, &legal()).unwrap();
+            let reference =
+                NeuralBehaviourGenerator::sizing_reference_observation(&obs, &legal()).unwrap();
+            for (key, value) in reference.as_object().unwrap() {
+                assert_eq!(&diag[key.as_str()], value, "mismatched sizing field {key}");
+            }
             let nll = g
                 .evaluate_observation_encoded(&profile(), &obs, &legal())
                 .unwrap();

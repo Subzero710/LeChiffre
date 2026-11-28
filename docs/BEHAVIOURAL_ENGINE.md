@@ -133,6 +133,17 @@ Le format `lechiffre.behavioural.history-benchmark.v1` contient les rapports, id
 
 La commande `--evaluate-unseen-behavioural` a été supprimée : elle ne garantissait pas la séparation des joueurs reliés par des mains communes. Le protocole courant mesure des nouvelles mains de joueurs présents dans Train ; un benchmark **réellement** indépendant par joueur exige une définition distincte de partitions par groupes disjoints. Aucun résultat de ce type n'est revendiqué par le test actuel.
 
+### Exports sizing (CLI, hors suite de tests)
+
+Les campagnes sur données réelles sont des commandes explicites, jamais des tests Rust ignorés dépendant de variables d'environnement ou de fichiers préexistants sur l'hôte. Les tests utilisent uniquement des fixtures autonomes. Le service Docker `behavioural` reçoit les chemins de données et de sortie par des montages explicites fournis à l'exécution.
+
+```text
+--export-sizing-reference-train <checkpoint.json> <parquet-dir> <manifest.json> <new-output.jsonl>
+--export-sizing-diagnostic <blueprint.json> <personalized.json> <parquet-dir> <manifest.json> <positive-history> <new-output.jsonl>
+```
+
+Le premier export utilise le checkpoint pour vérifier les empreintes et sélectionner ses sujets, sans inférence ni adaptation. Il écrit un en-tête de provenance, les mises Train avec leur grille légale exacte, puis un pied de fichier de comptage. Le second exporte sur Validation les prédictions Z0 et Z1 au budget explicite, pour deux checkpoints compatibles Blueprint et Personalized avant Momentary. Les modèles restent figés et l'adaptation Z1 n'utilise que Train. Aucun accès à des décisions Test pour l'évaluation, aucun réentraînement, aucun chemin local imposé, aucune écriture de checkpoint. Les sorties JSONL sont publiées uniquement après réussite complète et ne remplacent jamais un fichier existant.
+
 ### Sauvegarde et reprise
 
 Le format unique est `lechiffre.hierarchical.checkpoint.v13-cubic-bb-nll`. Les anciens formats V11/V12/V12.1 sont refusés sans conversion. V13 repart de l’initialisation V11 avec Adam, mais la NLL sizing remplace le CRPS dans l’objectif de toutes les phases. Les anciennes configurations `personalization_history_hands` sont refusées ; `personalization_epochs` et `personalization_extra_epochs` restent des entiers obligatoires.
