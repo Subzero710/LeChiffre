@@ -142,6 +142,295 @@ pub struct HierarchicalTrainer {
     dataset_fingerprint: Option<String>,
 }
 
+/// The predictive action Fisher, averaged over pre-action contexts at Z0.
+/// Coordinates are standardized by the original prior standard deviations.
+struct ActionFisherWhitening {
+    transform: Vec<Vec<f64>>,
+    spectrum: Vec<f64>,
+    scale: f64,
+    residual: f64,
+}
+
+/// Accumulate the exact conditional expectation over all legal actions.
+/// An observed action is never substituted for that expectation.
+#[allow(clippy::needless_range_loop)]
+fn accumulate_action_fisher(
+    generator: &NeuralBehaviourGenerator,
+    profile: &crate::behavioural::BehaviourProfile,
+    std: &[f32],
+    observation: &GeneratorObservation,
+    legal: &LegalActionSpace,
+    gram: &mut [Vec<f64>],
+) -> Result<(), HierarchicalTrainingError> {
+    for (probability, score) in
+        generator.predictive_action_scores_encoded(profile, observation, legal)?
+    {
+        let standardized: Vec<f64> = score
+            .iter()
+            .zip(std)
+            .map(|(g, s)| g * f64::from(*s))
+            .collect();
+        for i in 0..std.len() {
+            for j in 0..=i {
+                let value = probability * standardized[i] * standardized[j];
+                gram[i][j] += value;
+                if i != j {
+                    gram[j][i] += value;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn mean_fisher(gram: &mut [Vec<f64>], count: usize) -> Result<(), HierarchicalTrainingError> {
+    if count == 0 {
+        return Err(HierarchicalTrainingError::EmptyTraining);
+    }
+    for row in gram {
+        for x in row {
+            *x /= count as f64;
+            if !x.is_finite() {
+                return Err(HierarchicalTrainingError::NonFiniteUpdate);
+            }
+        }
+    }
+    Ok(())
+}
+
+impl ActionFisherWhitening {
+    #[allow(clippy::needless_range_loop)] // Dense indexed matrix products and Jacobi rotations.
+    fn from_fisher(gram: &[Vec<f64>]) -> Result<Self, HierarchicalTrainingError> {
+        let d = gram.len();
+        if d == 0
+            || gram
+                .iter()
+                .any(|r| r.len() != d || r.iter().any(|x| !x.is_finite()))
+        {
+            return Err(HierarchicalTrainingError::InvalidFisherGeometry(
+                "invalid Fisher matrix",
+            ));
+        }
+        let scale2 = (0..d).map(|i| gram[i][i]).sum::<f64>() / d as f64;
+        if !scale2.is_finite() || scale2 <= 0.0 {
+            return Err(HierarchicalTrainingError::InvalidFisherGeometry(
+                "nonpositive mean Fisher eigenvalue",
+            ));
+        }
+        if (0..d).any(|i| (0..d).any(|j| (gram[i][j] - gram[j][i]).abs() > 1e-14 * scale2)) {
+            return Err(HierarchicalTrainingError::InvalidFisherGeometry(
+                "nonsymmetric Fisher matrix",
+            ));
+        }
+        // Normalize for the eigensolver; the transform preserves trace(F)/d.
+        let mut a: Vec<Vec<f64>> = gram
+            .iter()
+            .map(|r| r.iter().map(|x| x / scale2).collect())
+            .collect();
+        let mut v = vec![vec![0.0; d]; d];
+        for (i, r) in v.iter_mut().enumerate() {
+            r[i] = 1.0;
+        }
+        let tolerance = 1e-15;
+        let mut converged = false;
+        for _ in 0..100 {
+            let mut off: f64 = 0.0;
+            for p in 0..d {
+                for q in p + 1..d {
+                    let apq = a[p][q];
+                    off = off.max(apq.abs());
+                    if apq.abs() <= tolerance {
+                        continue;
+                    }
+                    let tau = (a[q][q] - a[p][p]) / (2.0 * apq);
+                    let t = (if tau >= 0.0 { 1.0 } else { -1.0 }) / (tau.abs() + tau.hypot(1.0));
+                    let c = 1.0 / (1.0 + t * t).sqrt();
+                    let s = t * c;
+                    a[p][p] -= t * apq;
+                    a[q][q] += t * apq;
+                    a[p][q] = 0.0;
+                    a[q][p] = 0.0;
+                    for k in 0..d {
+                        if k != p && k != q {
+                            let x = a[k][p];
+                            let y = a[k][q];
+                            a[k][p] = c * x - s * y;
+                            a[p][k] = a[k][p];
+                            a[k][q] = s * x + c * y;
+                            a[q][k] = a[k][q];
+                        }
+                        let x = v[k][p];
+                        let y = v[k][q];
+                        v[k][p] = c * x - s * y;
+                        v[k][q] = s * x + c * y;
+                    }
+                }
+            }
+            if off <= tolerance {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            return Err(HierarchicalTrainingError::InvalidFisherGeometry(
+                "eigensolver did not converge",
+            ));
+        }
+        let eigen: Vec<f64> = (0..d).map(|i| a[i][i]).collect();
+        // Reject missing or numerically unresolved directions. No ridge,
+        // eigenvalue floor, pseudoinverse or identity substitution.
+        if eigen.iter().any(|x| !x.is_finite() || *x <= 1e-12) {
+            return Err(HierarchicalTrainingError::InvalidFisherGeometry(
+                "rank-deficient or ill-conditioned action Fisher",
+            ));
+        }
+        let scale = scale2.sqrt();
+        let transform: Vec<Vec<f64>> = (0..d)
+            .map(|i| {
+                (0..d)
+                    .map(|j| (0..d).map(|k| v[i][k] / eigen[k].sqrt() * v[j][k]).sum())
+                    .collect()
+            })
+            .collect();
+        let corrected = Self::congruence(gram, &transform)?;
+        let mut residual: f64 = 0.0;
+        for i in 0..d {
+            for j in 0..d {
+                let actual = corrected[i][j];
+                let target = if i == j { scale2 } else { 0.0 };
+                if !actual.is_finite() {
+                    return Err(HierarchicalTrainingError::NonFiniteUpdate);
+                }
+                residual = residual.max((actual - target).abs() / scale2);
+            }
+        }
+        if !residual.is_finite() || residual > 1e-8 {
+            return Err(HierarchicalTrainingError::InvalidFisherGeometry(
+                "whitening residual exceeds 1e-8",
+            ));
+        }
+        let mut spectrum: Vec<f64> = eigen.iter().map(|x| x * scale2).collect();
+        spectrum.sort_by(|a, b| b.total_cmp(a));
+        Ok(Self {
+            transform,
+            spectrum,
+            scale,
+            residual,
+        })
+    }
+
+    /// T^T F T; used on Train and independently on held-out contexts.
+    fn congruence(
+        gram: &[Vec<f64>],
+        t: &[Vec<f64>],
+    ) -> Result<Vec<Vec<f64>>, HierarchicalTrainingError> {
+        let d = gram.len();
+        let ft: Vec<Vec<f64>> = (0..d)
+            .map(|i| {
+                (0..d)
+                    .map(|j| (0..d).map(|k| gram[i][k] * t[k][j]).sum())
+                    .collect()
+            })
+            .collect();
+        let corrected: Vec<Vec<f64>> = (0..d)
+            .map(|i| {
+                (0..d)
+                    .map(|j| (0..d).map(|k| t[k][i] * ft[k][j]).sum())
+                    .collect()
+            })
+            .collect();
+        if corrected.iter().flatten().any(|x| !x.is_finite()) {
+            return Err(HierarchicalTrainingError::NonFiniteUpdate);
+        }
+        Ok(corrected)
+    }
+
+    fn profile(
+        &self,
+        blueprint: &BehaviourBlueprint,
+        generator: &NeuralBehaviourGenerator,
+        u: &[f64],
+    ) -> Result<crate::behavioural::BehaviourProfile, HierarchicalTrainingError> {
+        if u.len() != self.transform.len()
+            || u.len() != blueprint.centre().dimension()
+            || u.iter().any(|x| !x.is_finite())
+        {
+            return Err(HierarchicalTrainingError::InvalidConfiguration);
+        }
+        // Copy Z0 verbatim at initialization; do not recompute the shared model.
+        if u.iter().all(|&x| x == 0.0) {
+            return Ok(blueprint.centre().clone());
+        }
+        let z = self
+            .transform
+            .iter()
+            .zip(blueprint.centre().as_slice())
+            .zip(blueprint.prior_std())
+            .map(|((r, &z0), &std)| {
+                (f64::from(z0) + f64::from(std) * r.iter().zip(u).map(|(a, b)| a * b).sum::<f64>())
+                    as f32
+            })
+            .collect();
+        Ok(generator.latent_config().profile(z)?)
+    }
+
+    fn pullback(&self, gradient: &[f64], std: &[f32]) -> Vec<f64> {
+        // g_u = (diag(std) T)^T g_z.
+        (0..self.transform.len())
+            .map(|j| {
+                self.transform
+                    .iter()
+                    .zip(gradient)
+                    .zip(std)
+                    .map(|((r, g), s)| r[j] * g * f64::from(*s))
+                    .sum()
+            })
+            .collect()
+    }
+
+    fn advance(
+        &self,
+        blueprint: &BehaviourBlueprint,
+        generator: &NeuralBehaviourGenerator,
+        config: BaselineAdaptationConfig,
+        u: &mut [f64],
+        precision: &mut [f64],
+        rows: &[(GeneratorObservation, LegalActionSpace)],
+    ) -> Result<(), HierarchicalTrainingError> {
+        if rows.is_empty() {
+            return Err(HierarchicalTrainingError::EmptyTraining);
+        }
+        let z = self.profile(blueprint, generator, u)?;
+        let d = u.len();
+        let mut mean = vec![0.0; d];
+        let mut square = vec![0.0; d];
+        for (obs, legal) in rows {
+            let loss = generator.evaluate_observation_encoded(&z, obs, legal)?;
+            let raw: Vec<f64> = loss.latent_gradient.into_iter().map(f64::from).collect();
+            let g = self.pullback(&raw, blueprint.prior_std());
+            for i in 0..d {
+                mean[i] += g[i];
+                square[i] += g[i] * g[i];
+            }
+        }
+        let n = rows.len() as f64;
+        let limit = config.max_step_prior_std();
+        let mut next_u = u.to_vec();
+        let mut next_p = precision.to_vec();
+        for i in 0..d {
+            next_p[i] += square[i] / n;
+            next_u[i] += (-config.learning_rate() * mean[i] / n / next_p[i]).clamp(-limit, limit);
+            if !next_p[i].is_finite() || next_p[i] <= 0.0 || !next_u[i].is_finite() {
+                return Err(HierarchicalTrainingError::NonFiniteUpdate);
+            }
+        }
+        self.profile(blueprint, generator, &next_u)?;
+        u.copy_from_slice(&next_u);
+        precision.copy_from_slice(&next_p);
+        Ok(())
+    }
+}
+
 impl HierarchicalTrainer {
     /// All hyperparameters and the initial population prior are explicit.
     /// The initial Z0 is not a pretrained population model. Use
@@ -1158,6 +1447,233 @@ impl HierarchicalTrainer {
         Err(HierarchicalTrainingError::InvalidConfiguration)
     }
 
+    /// Paired experiment: same frozen G, same Train window, same adaptation
+    /// rate and standardized per-coordinate clipping, different latent geometry.
+    #[allow(clippy::needless_range_loop)] // Accumulate both dense outer products.
+    pub fn diagnose_action_fisher_whitening<P: ExactLegalityProvider>(
+        &self,
+        dataset: &BehaviourParquetDataset,
+        partitions: &DatasetPartitions,
+        hands: usize,
+        provider: &mut P,
+    ) -> Result<Value, HierarchicalTrainingError> {
+        self.check_evaluation_dataset(dataset, partitions)?;
+        selected_subjects(dataset, &self.last_subjects)?;
+        if hands == 0 || self.completed_epochs() != (100, 0, 0) {
+            return Err(HierarchicalTrainingError::InvalidConfiguration);
+        }
+        let model_id = self.model_id()?;
+        let d = self.blueprint.centre().dimension();
+        let mut train_fisher = vec![vec![0.0; d]; d];
+        let mut train_count = 0usize;
+        // All Train decisions, including unselected subjects, exactly as for
+        // the population Blueprint. Order is deterministic, no Validation/Test.
+        let mut memberships = dataset
+            .subjects
+            .iter()
+            .flat_map(|(&id, rows)| rows.iter().map(move |row| (id, row)))
+            .filter(|(_, row)| partitions.contains_train(dataset.hands[row.hand_slot].hand_index))
+            .collect::<Vec<_>>();
+        memberships
+            .sort_unstable_by_key(|(id, row)| (dataset.hands[row.hand_slot].hand_index, *id));
+        for (id, membership) in memberships {
+            let hand = dataset.hands[membership.hand_slot].materialize(membership.subject_position);
+            for row in subject_decisions(&hand) {
+                let obs = decode_decision(&hand, row)?;
+                let legal = lookup(provider, id, &hand, row)?;
+                accumulate_action_fisher(
+                    &self.generator,
+                    self.blueprint.centre(),
+                    self.blueprint.prior_std(),
+                    &obs,
+                    &legal,
+                    &mut train_fisher,
+                )?;
+                train_count += 1;
+            }
+        }
+        let expected = dataset
+            .hands
+            .iter()
+            .filter(|h| partitions.contains_train(h.hand_index))
+            .map(|h| h.sequence_indexes.len())
+            .sum::<usize>();
+        if train_count != expected {
+            return Err(HierarchicalTrainingError::PopulationCoverageMismatch {
+                expected,
+                observed: train_count,
+            });
+        }
+        mean_fisher(&mut train_fisher, train_count)?;
+        let whitening = ActionFisherWhitening::from_fisher(&train_fisher)?;
+        let train_corrected =
+            ActionFisherWhitening::congruence(&train_fisher, &whitening.transform)?;
+        let adapter = PlayerBaselineAdapter::new(self.blueprint.clone(), self.baseline_config)?;
+        let mut subjects = Vec::new();
+        let mut validation_fisher = vec![vec![0.0; d]; d];
+        let mut endpoint_reference_fisher = vec![vec![0.0; d]; d];
+        let mut endpoint_whitened_fisher = vec![vec![0.0; d]; d];
+        let mut action_gram = vec![vec![0.0; d]; d];
+        let mut action_gram_white = vec![vec![0.0; d]; d];
+        let mut n_gram = 0usize;
+        for &id in &self.last_subjects {
+            let history = self.evaluation_train_history(dataset, partitions, id)?;
+            if history.len() < hands {
+                return Err(HierarchicalTrainingError::InsufficientHistory {
+                    subject: id,
+                    required: hands,
+                    available: history.len(),
+                });
+            }
+            let mut validation = Vec::new();
+            for membership in &dataset.subjects[&id] {
+                let hand = &dataset.hands[membership.hand_slot];
+                if partitions.contains_evaluation(EvaluationPartition::Validation, hand.hand_index)
+                {
+                    let hand = hand.materialize(membership.subject_position);
+                    for row in subject_decisions(&hand) {
+                        validation.push((
+                            decode_decision(&hand, row)?,
+                            lookup(provider, id, &hand, row)?,
+                        ));
+                    }
+                }
+            }
+            if validation.is_empty() {
+                return Err(HierarchicalTrainingError::EmptyEvaluationSubject(
+                    id,
+                    EvaluationPartition::Validation,
+                ));
+            }
+            // Read-only empirical second moment of observed action gradients at Z0;
+            // never used to compute the whitening or fit a profile.
+            for (obs, legal) in &validation {
+                accumulate_action_fisher(
+                    &self.generator,
+                    self.blueprint.centre(),
+                    self.blueprint.prior_std(),
+                    obs,
+                    legal,
+                    &mut validation_fisher,
+                )?;
+                let (_, g) = self.generator.diagnostic_action_gradient(
+                    self.blueprint.centre(),
+                    obs,
+                    legal,
+                )?;
+                let w = whitening.pullback(&g, self.blueprint.prior_std());
+                let original: Vec<f64> = g
+                    .iter()
+                    .zip(self.blueprint.prior_std())
+                    .map(|(x, s)| x * f64::from(*s))
+                    .collect();
+                for i in 0..d {
+                    for j in 0..d {
+                        action_gram[i][j] += original[i] * original[j];
+                        action_gram_white[i][j] += w[i] * w[j];
+                    }
+                }
+                n_gram += 1;
+            }
+            let mut online = adapter.initialize_player();
+            let mut u = vec![0.0; d];
+            let mut precision = vec![1.0; d];
+            let mut trajectory = Vec::new();
+            for n in 0..=hands {
+                let mut support_index = None;
+                let mut support_decisions = 0;
+                if n > 0 {
+                    let (index, hand) = &history[history.len() - hands + n - 1];
+                    let mut rows = Vec::new();
+                    for row in subject_decisions(hand) {
+                        rows.push((
+                            decode_decision(hand, row)?,
+                            lookup(provider, id, hand, row)?,
+                        ));
+                    }
+                    adapter.adapt_hand(&mut online, &self.generator, *index, &rows)?;
+                    whitening.advance(
+                        &self.blueprint,
+                        &self.generator,
+                        self.baseline_config,
+                        &mut u,
+                        &mut precision,
+                        &rows,
+                    )?;
+                    support_index = Some(*index);
+                    support_decisions = rows.len();
+                }
+                let ordinary = online.baseline().profile();
+                let corrected = whitening.profile(&self.blueprint, &self.generator, &u)?;
+                if n == 0
+                    && (ordinary != self.blueprint.centre()
+                        || &corrected != self.blueprint.centre())
+                {
+                    return Err(HierarchicalTrainingError::InvalidConfiguration);
+                }
+                // Whitening is local at Z0. Measure whether the geometry
+                // remains balanced after adapting, without refitting T.
+                if n == hands {
+                    for (obs, legal) in &validation {
+                        accumulate_action_fisher(
+                            &self.generator,
+                            ordinary,
+                            self.blueprint.prior_std(),
+                            obs,
+                            legal,
+                            &mut endpoint_reference_fisher,
+                        )?;
+                        accumulate_action_fisher(
+                            &self.generator,
+                            &corrected,
+                            self.blueprint.prior_std(),
+                            obs,
+                            legal,
+                            &mut endpoint_whitened_fisher,
+                        )?;
+                    }
+                }
+                let raw = self.diagnostic_profile_scores(&validation, ordinary)?;
+                let white = self.diagnostic_profile_scores(&validation, &corrected)?;
+                if n == 0 && raw != white {
+                    return Err(HierarchicalTrainingError::InvalidConfiguration);
+                }
+                trajectory.push(json!({"hands": n, "hand_index": support_index, "support_decisions": support_decisions,
+                    "reference": {"profile": ordinary.as_slice(), "validation":raw},
+                    "whitened": {"profile":corrected.as_slice(), "u":u, "precision_u":precision, "validation":white}}));
+            }
+            subjects.push(json!({"subject":id,"trajectory":trajectory}));
+        }
+        if n_gram == 0 || self.model_id()? != model_id {
+            return Err(HierarchicalTrainingError::InvalidConfiguration);
+        }
+        for row in action_gram.iter_mut().chain(action_gram_white.iter_mut()) {
+            for x in row {
+                *x /= n_gram as f64;
+                if !x.is_finite() {
+                    return Err(HierarchicalTrainingError::NonFiniteUpdate);
+                }
+            }
+        }
+        mean_fisher(&mut validation_fisher, n_gram)?;
+        let validation_corrected =
+            ActionFisherWhitening::congruence(&validation_fisher, &whitening.transform)?;
+        mean_fisher(&mut endpoint_reference_fisher, n_gram)?;
+        mean_fisher(&mut endpoint_whitened_fisher, n_gram)?;
+        let endpoint_corrected_coordinates =
+            ActionFisherWhitening::congruence(&endpoint_whitened_fisher, &whitening.transform)?;
+        Ok(
+            json!({"format":"lechiffre.behavioural.action-fisher-whitening.v1", "model_id":model_id,
+            "dataset_fingerprint":dataset.dataset_fingerprint(), "manifest_fingerprint":partitions.manifest_fingerprint(), "legality_fingerprint":dataset.legality_fingerprint()?,
+            "epochs":{"blueprint":100,"personalization":0,"momentary":0}, "history":"prefixes_of_one_fixed_latest_exploitable_train_window_per_subject", "ordering":"ingestion_not_verified_chronological", "partition":"validation", "window_hands":hands,
+            "learning_rate":self.baseline_config.learning_rate(), "max_step_standardized":self.baseline_config.max_step_prior_std(), "z0":self.blueprint.centre().as_slice(), "prior_std":self.blueprint.prior_std(),
+            "whitening":{"method":"exact_predictive_action_fisher_at_z0_prior_standardized_trace_preserving", "transform":whitening.transform, "train_eigenvalues":whitening.spectrum, "target_eigenvalue":whitening.scale*whitening.scale, "relative_fisher_residual":whitening.residual, "fit_partition":"train", "adaptation_objective":"joint_action_sizing_timing_nll"},
+            "predictive_action_fisher_at_z0":{"train":{"decisions":train_count,"reference":train_fisher,"whitened":train_corrected},"validation":{"decisions":n_gram,"reference":validation_fisher,"whitened":validation_corrected}},
+            "predictive_action_fisher_at_final_z1":{"partition":"validation", "hands":hands,"decisions":n_gram,"reference_in_standardized_z":endpoint_reference_fisher,"whitened_in_standardized_z":endpoint_whitened_fisher,"whitened_in_u":endpoint_corrected_coordinates},
+            "action_gradient_second_moment_at_z0":{"decisions":n_gram,"reference":action_gram,"whitened":action_gram_white}, "subjects":subjects}),
+        )
+    }
+
     fn diagnostic_profile_scores(
         &self,
         rows: &[(GeneratorObservation, LegalActionSpace)],
@@ -1215,6 +1731,462 @@ impl HierarchicalTrainer {
             "sizing_nll_given_wager": (wagers > 0).then(|| sizing / wagers as f64),
             "joint_nll": (action + timing + sizing) / rows.len() as f64,
         }))
+    }
+
+    /// Diagnostic only: compare policies in one fixed, unit-action-Fisher
+    /// coordinate system. No Validation context enters the fitted transform.
+    #[allow(clippy::needless_range_loop)]
+    pub fn diagnose_canonical_latent_speed<P: ExactLegalityProvider>(
+        &self,
+        dataset: &BehaviourParquetDataset,
+        partitions: &DatasetPartitions,
+        hands: usize,
+        provider: &mut P,
+    ) -> Result<Value, HierarchicalTrainingError> {
+        use crate::behavioural::BehaviourProfile;
+        self.check_evaluation_dataset(dataset, partitions)?;
+        selected_subjects(dataset, &self.last_subjects)?;
+        if self.completed_epochs() != (100, 0, 0) || hands == 0 {
+            return Err(HierarchicalTrainingError::InvalidConfiguration);
+        }
+        let model_id = self.model_id()?;
+        let z0 = self.blueprint.centre();
+        let std = self.blueprint.prior_std();
+        let d = z0.dimension();
+        let mut fisher = vec![vec![0.0; d]; d];
+        let mut train_count = 0usize;
+        let mut memberships = dataset
+            .subjects
+            .iter()
+            .flat_map(|(&id, rows)| rows.iter().map(move |row| (id, row)))
+            .filter(|(_, row)| partitions.contains_train(dataset.hands[row.hand_slot].hand_index))
+            .collect::<Vec<_>>();
+        memberships
+            .sort_unstable_by_key(|(id, row)| (dataset.hands[row.hand_slot].hand_index, *id));
+        for (id, membership) in memberships {
+            let hand = dataset.hands[membership.hand_slot].materialize(membership.subject_position);
+            for row in subject_decisions(&hand) {
+                let obs = decode_decision(&hand, row)?;
+                let legal = lookup(provider, id, &hand, row)?;
+                accumulate_action_fisher(&self.generator, z0, std, &obs, &legal, &mut fisher)?;
+                train_count += 1;
+            }
+        }
+        let expected = dataset
+            .hands
+            .iter()
+            .filter(|h| partitions.contains_train(h.hand_index))
+            .map(|h| h.sequence_indexes.len())
+            .sum::<usize>();
+        if train_count != expected {
+            return Err(HierarchicalTrainingError::PopulationCoverageMismatch {
+                expected,
+                observed: train_count,
+            });
+        }
+        mean_fisher(&mut fisher, train_count)?;
+        let trace = ActionFisherWhitening::from_fisher(&fisher)?;
+        let scale = trace.scale;
+        let canonical = ActionFisherWhitening {
+            transform: trace
+                .transform
+                .iter()
+                .map(|row| row.iter().map(|x| x / scale).collect())
+                .collect(),
+            spectrum: trace.spectrum.clone(),
+            scale: 1.0,
+            residual: trace.residual,
+        };
+        let unit_fisher = ActionFisherWhitening::congruence(&fisher, &canonical.transform)?;
+        if (0..d).any(|i| {
+            (0..d).any(|j| (unit_fisher[i][j] - (if i == j { 1.0 } else { 0.0 })).abs() > 1e-8)
+        }) {
+            return Err(HierarchicalTrainingError::InvalidConfiguration);
+        }
+        // Since T = F^-1/2 is symmetric, F T = F^1/2 is its inverse.
+        let inverse = (0..d)
+            .map(|i| {
+                (0..d)
+                    .map(|j| {
+                        (0..d)
+                            .map(|k| fisher[i][k] * canonical.transform[k][j])
+                            .sum::<f64>()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let coordinates = |profile: &BehaviourProfile| -> Vec<f64> {
+            let z = profile
+                .as_slice()
+                .iter()
+                .zip(z0.as_slice())
+                .zip(std)
+                .map(|((&a, &b), &s)| (f64::from(a) - f64::from(b)) / f64::from(s))
+                .collect::<Vec<_>>();
+            inverse
+                .iter()
+                .map(|r| r.iter().zip(&z).map(|(a, b)| a * b).sum())
+                .collect()
+        };
+        let distance = |a: &[f64], b: &[f64]| -> f64 {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).powi(2))
+                .sum::<f64>()
+                .sqrt()
+        };
+        let base_lr = self.baseline_config.learning_rate();
+        let base_cap = self.baseline_config.max_step_prior_std();
+        let trace_precision = 1.0 / (scale * scale);
+        let trace_cap = scale * base_cap;
+        // Factors vary the learning rate only within each group. Changing
+        // initial precision and changing the cap are separate comparisons.
+        let mut policies = Vec::new();
+        for (group, prior, cap, isotropic, factors) in [
+            (
+                "trace_equivalent",
+                trace_precision,
+                trace_cap,
+                false,
+                &[1.0, 2.0, 5.0, 10.0, 25.0][..],
+            ),
+            (
+                "unit_precision",
+                1.0,
+                trace_cap,
+                false,
+                &[1.0, 5.0, 25.0][..],
+            ),
+            (
+                "unit_precision_wide_cap",
+                1.0,
+                base_cap,
+                false,
+                &[1.0, 5.0, 25.0][..],
+            ),
+            (
+                "unit_precision_isotropic",
+                1.0,
+                base_cap * (d as f64).sqrt(),
+                true,
+                &[1.0, 5.0, 25.0][..],
+            ),
+        ] {
+            for &factor in factors {
+                let config = BaselineAdaptationConfig::new(base_lr * factor, cap)?;
+                policies.push((format!("{group}_x{factor}"), prior, config, isotropic));
+            }
+        }
+        let adapter = PlayerBaselineAdapter::new(self.blueprint.clone(), self.baseline_config)?;
+        let policy_metadata = policies.iter().map(|(name, prior, config, isotropic)| json!({
+            "name":name, "initial_precision":prior, "learning_rate":config.learning_rate(),
+            "cap":config.max_step_prior_std(), "cap_kind":if *isotropic {"l2_norm"} else {"per_coordinate"},
+            "precision_kind":if *isotropic {"scalar_mean_squared_gradient"} else {"diagonal_squared_gradient"},
+        })).collect::<Vec<_>>();
+        // The reference and all policies see exactly the same hands and the
+        // same validation rows. Each state belongs to exactly one subject.
+        let mut subjects = Vec::new();
+        let mut common_contexts = Vec::new();
+        let mut final_profiles: Vec<Vec<BehaviourProfile>> = vec![Vec::new(); policies.len() + 1];
+        let mut final_coordinates: Vec<Vec<Vec<f64>>> = vec![Vec::new(); policies.len() + 1];
+        let mut endpoint_fisher = vec![vec![vec![0.0; d]; d]; policies.len() + 1];
+        let mut validation_count = 0usize;
+        for &id in &self.last_subjects {
+            let history = self.evaluation_train_history(dataset, partitions, id)?;
+            if history.len() < hands {
+                return Err(HierarchicalTrainingError::InsufficientHistory {
+                    subject: id,
+                    required: hands,
+                    available: history.len(),
+                });
+            }
+            let mut validation = Vec::new();
+            for membership in &dataset.subjects[&id] {
+                let hand = &dataset.hands[membership.hand_slot];
+                if partitions.contains_evaluation(EvaluationPartition::Validation, hand.hand_index)
+                {
+                    let hand = hand.materialize(membership.subject_position);
+                    for row in subject_decisions(&hand) {
+                        validation.push((
+                            decode_decision(&hand, row)?,
+                            lookup(provider, id, &hand, row)?,
+                        ));
+                    }
+                }
+            }
+            if validation.is_empty() {
+                return Err(HierarchicalTrainingError::EmptyEvaluationSubject(
+                    id,
+                    EvaluationPartition::Validation,
+                ));
+            }
+            validation_count += validation.len();
+            let mut online = adapter.initialize_player();
+            let mut states = policies
+                .iter()
+                .map(|(_, prior, _, _)| (vec![0.0; d], vec![*prior; d]))
+                .collect::<Vec<_>>();
+            let baseline_probabilities = validation
+                .iter()
+                .map(|(obs, legal)| {
+                    self.generator
+                        .predictive_action_probabilities_encoded(z0, obs, legal)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut previous_probabilities =
+                vec![baseline_probabilities.clone(); policies.len() + 1];
+            let mut previous_coordinates = vec![vec![0.0; d]; policies.len() + 1];
+            let mut trajectory = Vec::new();
+            for n in 0..=hands {
+                let mut index = None;
+                let mut count = 0;
+                if n > 0 {
+                    let (hand_index, hand) = &history[history.len() - hands + n - 1];
+                    let mut rows = Vec::new();
+                    for row in subject_decisions(hand) {
+                        rows.push((
+                            decode_decision(hand, row)?,
+                            lookup(provider, id, hand, row)?,
+                        ));
+                    }
+                    adapter.adapt_hand(&mut online, &self.generator, *hand_index, &rows)?;
+                    for ((_, _, config, isotropic), (u, precision)) in
+                        policies.iter().zip(&mut states)
+                    {
+                        if *isotropic {
+                            self.advance_canonical_isotropic(
+                                &canonical, *config, u, precision, &rows,
+                            )?;
+                        } else {
+                            canonical.advance(
+                                &self.blueprint,
+                                &self.generator,
+                                *config,
+                                u,
+                                precision,
+                                &rows,
+                            )?;
+                        }
+                    }
+                    index = Some(*hand_index);
+                    count = rows.len();
+                }
+                let mut profiles = vec![online.baseline().profile().clone()];
+                for (u, _) in &states {
+                    profiles.push(canonical.profile(&self.blueprint, &self.generator, u)?);
+                }
+                let mut results = Vec::new();
+                for (i, profile) in profiles.into_iter().enumerate() {
+                    let u = coordinates(&profile);
+                    let step = distance(&u, &previous_coordinates[i]);
+                    let from_zero = u.iter().map(|x| x * x).sum::<f64>().sqrt();
+                    let (scores, probabilities) = self.canonical_policy_scores(
+                        &validation,
+                        &profile,
+                        &baseline_probabilities,
+                    )?;
+                    let mut zero_sq = 0.0;
+                    let mut step_sq = 0.0;
+                    let mut step_tv = 0.0;
+                    for (j, p) in probabilities.iter().enumerate() {
+                        zero_sq += canonical_action_distance_squared(p, &baseline_probabilities[j]);
+                        let old = &previous_probabilities[i][j];
+                        step_sq += canonical_action_distance_squared(p, old);
+                        step_tv += 0.5 * p.iter().zip(old).map(|(a, b)| (a - b).abs()).sum::<f64>();
+                    }
+                    if n == hands {
+                        for (obs, legal) in &validation {
+                            accumulate_action_fisher(
+                                &self.generator,
+                                &profile,
+                                std,
+                                obs,
+                                legal,
+                                &mut endpoint_fisher[i],
+                            )?;
+                        }
+                    }
+                    if n == 0 && (&profile != z0 || step != 0.0 || zero_sq != 0.0 || step_sq != 0.0)
+                    {
+                        return Err(HierarchicalTrainingError::InvalidConfiguration);
+                    }
+                    let name = if i == 0 {
+                        "original"
+                    } else {
+                        policies[i - 1].0.as_str()
+                    };
+                    results.push(json!({"name":name, "profile":profile.as_slice(), "canonical_u":u,
+                        "canonical_step":step,"canonical_distance_from_z0":from_zero,
+                        "action_distance_from_z0":(zero_sq/validation.len() as f64).sqrt(),
+                        "action_step_distance":(step_sq/validation.len() as f64).sqrt(),
+                        "mean_step_tv":step_tv/validation.len() as f64, "precision_canonical":if i == 0 {None} else {Some(&states[i-1].1)}, "validation":scores}));
+                    if n == hands {
+                        final_profiles[i].push(profile.clone());
+                        final_coordinates[i].push(u.clone());
+                    }
+                    previous_probabilities[i] = probabilities;
+                    previous_coordinates[i] = u;
+                }
+                if n == 0
+                    && results
+                        .iter()
+                        .any(|r| r["validation"] != results[0]["validation"])
+                {
+                    return Err(HierarchicalTrainingError::InvalidConfiguration);
+                }
+                trajectory.push(json!({"hands":n,"hand_index":index,"support_decisions":count,"policies":results}));
+            }
+            subjects.push(json!({"subject":id,"trajectory":trajectory}));
+            common_contexts.extend(validation);
+        }
+        // Evaluate every final profile on the SAME pooled held-out contexts,
+        // rather than comparing probabilities conditioned on different hands.
+        let mut geometry = Vec::new();
+        for (i, profiles) in final_profiles.iter().enumerate() {
+            let k = profiles.len();
+            let mut pair_sq = vec![vec![0.0; k]; k];
+            for (obs, legal) in &common_contexts {
+                let predictions = profiles
+                    .iter()
+                    .map(|z| {
+                        self.generator
+                            .predictive_action_probabilities_encoded(z, obs, legal)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                for a in 0..k {
+                    for b in a + 1..k {
+                        pair_sq[a][b] +=
+                            canonical_action_distance_squared(&predictions[a], &predictions[b]);
+                    }
+                }
+            }
+            let mut pairs = Vec::new();
+            for a in 0..k {
+                for b in a + 1..k {
+                    pairs.push(json!({"subject_a":self.last_subjects[a], "subject_b":self.last_subjects[b],
+                        "canonical_distance":distance(&final_coordinates[i][a], &final_coordinates[i][b]),
+                        "action_distance":(pair_sq[a][b]/validation_count as f64).sqrt()}));
+                }
+            }
+            mean_fisher(&mut endpoint_fisher[i], validation_count)?;
+            let final_fisher =
+                ActionFisherWhitening::congruence(&endpoint_fisher[i], &canonical.transform)?;
+            let name = if i == 0 {
+                "original"
+            } else {
+                policies[i - 1].0.as_str()
+            };
+            geometry.push(json!({"name":name,"pairs":pairs,"endpoint_action_fisher_in_canonical_u":final_fisher}));
+        }
+        if self.model_id()? != model_id {
+            return Err(HierarchicalTrainingError::InvalidConfiguration);
+        }
+        Ok(
+            json!({"format":"lechiffre.behavioural.canonical-latent-speed.v1", "model_id":model_id,
+            "dataset_fingerprint":dataset.dataset_fingerprint(),"manifest_fingerprint":partitions.manifest_fingerprint(),"legality_fingerprint":dataset.legality_fingerprint()?,
+            "epochs":{"blueprint":100,"personalization":0,"momentary":0},"partition":"validation","ordering":"ingestion_not_verified_chronological","window_hands":hands,
+            "history":"prefixes_of_one_fixed_latest_exploitable_train_window_per_subject", "adaptation_objective":"joint_action_sizing_timing_nll",
+            "train_decisions":train_count,"validation_decisions":validation_count,"z0":z0.as_slice(),"prior_std":std,
+            "canonical":{"method":"unit_predictive_action_fisher_at_z0_train_only","transform":canonical.transform,"inverse":inverse,"train_fisher":fisher,"train_fisher_corrected":unit_fisher,"previous_scale":scale,"previous_equivalent_precision":trace_precision,"previous_equivalent_cap":trace_cap},
+            "action_distance":"sqrt(mean_context(4*sum_action((sqrt(p)-sqrt(q))^2)))", "policies":policy_metadata,"subjects":subjects,"final_geometry":geometry}),
+        )
+    }
+
+    /// Scalar precision and a spherical cap commute with orthogonal changes
+    /// of canonical coordinates. The diagonal adapter does not.
+    fn advance_canonical_isotropic(
+        &self,
+        geometry: &ActionFisherWhitening,
+        config: BaselineAdaptationConfig,
+        u: &mut [f64],
+        precision: &mut [f64],
+        rows: &[(GeneratorObservation, LegalActionSpace)],
+    ) -> Result<(), HierarchicalTrainingError> {
+        if rows.is_empty() || u.is_empty() || precision.len() != u.len() {
+            return Err(HierarchicalTrainingError::InvalidConfiguration);
+        }
+        let z = geometry.profile(&self.blueprint, &self.generator, u)?;
+        let mut mean = vec![0.0; u.len()];
+        let mut square = 0.0;
+        for (obs, legal) in rows {
+            let loss = self
+                .generator
+                .evaluate_observation_encoded(&z, obs, legal)?;
+            let raw: Vec<f64> = loss.latent_gradient.into_iter().map(f64::from).collect();
+            let g = geometry.pullback(&raw, self.blueprint.prior_std());
+            for (sum, value) in mean.iter_mut().zip(g) {
+                *sum += value;
+                square += value * value;
+            }
+        }
+        for value in &mut mean {
+            *value /= rows.len() as f64;
+        }
+        let next_p = precision[0] + square / (rows.len() as f64 * u.len() as f64);
+        let delta = canonical_isotropic_delta(&mean, next_p, config)?;
+        let next = u.iter().zip(delta).map(|(a, b)| a + b).collect::<Vec<_>>();
+        geometry.profile(&self.blueprint, &self.generator, &next)?;
+        u.copy_from_slice(&next);
+        precision.fill(next_p);
+        Ok(())
+    }
+
+    fn canonical_policy_scores(
+        &self,
+        rows: &[(GeneratorObservation, LegalActionSpace)],
+        profile: &crate::behavioural::BehaviourProfile,
+        baseline: &[[f64; ACTION_COUNT]],
+    ) -> Result<(Value, Vec<[f64; ACTION_COUNT]>), HierarchicalTrainingError> {
+        if rows.is_empty() || rows.len() != baseline.len() {
+            return Err(HierarchicalTrainingError::EmptyTraining);
+        }
+        let mut correct = 0usize;
+        let mut changed = 0usize;
+        let mut fixed = 0;
+        let mut broken = 0;
+        let mut tv = 0.0;
+        let mut action = 0.0;
+        let mut timing = 0.0;
+        let mut sizing = 0.0;
+        let mut wagers = 0usize;
+        let mut confusion = [[0usize; ACTION_COUNT]; ACTION_COUNT];
+        let mut probabilities = Vec::with_capacity(rows.len());
+        for ((observation, legal), &p0) in rows.iter().zip(baseline) {
+            let (loss, p) = self
+                .generator
+                .score_observation_with_probabilities_encoded(profile, observation, legal)?;
+            probabilities.push(p);
+            let actual = usize::from(action_id(observation.observed.kind));
+            let pred = predicted_action(&p);
+            let base = predicted_action(&p0);
+            correct += usize::from(pred == actual);
+            changed += usize::from(pred != base);
+            fixed += usize::from(base != actual && pred == actual);
+            broken += usize::from(base == actual && pred != actual);
+            confusion[actual][pred] += 1;
+            tv += 0.5 * p.iter().zip(p0).map(|(a, b)| (a - b).abs()).sum::<f64>();
+            action += loss.action;
+            timing += loss.timing;
+            sizing += loss.sizing;
+            if matches!(
+                observation.observed.kind,
+                crate::behavioural::ActionKind::Bet | crate::behavioural::ActionKind::Raise
+            ) {
+                wagers += 1;
+            }
+        }
+        Ok((
+            json!({
+                "decisions": rows.len(), "wagers": wagers, "correct": correct,
+                "accuracy": correct as f64 / rows.len() as f64,
+                "argmax_changed_vs_z0": changed, "wrong_to_right": fixed, "right_to_wrong": broken,
+                "mean_tv_vs_z0": tv / rows.len() as f64, "confusion_actual_predicted": confusion,
+                "action_nll": action / rows.len() as f64, "timing_nll": timing / rows.len() as f64,
+                "sizing_nll_given_wager": (wagers > 0).then(|| sizing / wagers as f64),
+                "joint_nll": (action + timing + sizing) / rows.len() as f64,
+            }),
+            probabilities,
+        ))
     }
 
     /// Score the population reference before A or personalization are trained.
@@ -1817,6 +2789,41 @@ impl HierarchicalTrainer {
 }
 
 /// Deterministic argmax; ties retain the lowest action code.
+fn canonical_isotropic_delta(
+    gradient: &[f64],
+    precision: f64,
+    config: BaselineAdaptationConfig,
+) -> Result<Vec<f64>, HierarchicalTrainingError> {
+    if !precision.is_finite() || precision <= 0.0 {
+        return Err(HierarchicalTrainingError::NonFiniteUpdate);
+    }
+    let mut delta = gradient
+        .iter()
+        .map(|g| -config.learning_rate() * g / precision)
+        .collect::<Vec<_>>();
+    let norm = delta.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if !norm.is_finite() {
+        return Err(HierarchicalTrainingError::NonFiniteUpdate);
+    }
+    if norm > config.max_step_prior_std() {
+        let scale = config.max_step_prior_std() / norm;
+        for x in &mut delta {
+            *x *= scale;
+        }
+    }
+    Ok(delta)
+}
+
+/// Scaled Hellinger distance squared. Its local quadratic term is the
+/// predictive Fisher metric, and the exact distance is bounded by 2 sqrt(2).
+fn canonical_action_distance_squared(a: &[f64; ACTION_COUNT], b: &[f64; ACTION_COUNT]) -> f64 {
+    4.0 * a
+        .iter()
+        .zip(b)
+        .map(|(p, q)| (p.sqrt() - q.sqrt()).powi(2))
+        .sum::<f64>()
+}
+
 fn predicted_action(probabilities: &[f64; ACTION_COUNT]) -> usize {
     let mut best = 0;
     for i in 1..ACTION_COUNT {
@@ -1893,6 +2900,7 @@ enum SizingExportPartition {
 
 #[derive(Debug)]
 pub enum HierarchicalTrainingError {
+    InvalidFisherGeometry(&'static str),
     InvalidConfiguration,
     InvalidSizingExport(String),
     InvalidPhaseOrHistory,
@@ -2460,6 +3468,203 @@ mod tests {
         ));
         assert_eq!(trainer.model_id().unwrap(), model_id);
         assert_eq!(trainer.completed_epochs(), (1, 0, 0));
+    }
+
+    #[test]
+    fn action_fisher_whitening_equalizes_correlated_directions_and_rejects_rank_loss() {
+        let f = vec![vec![10.0, 3.0], vec![3.0, 1.25]];
+        let w = ActionFisherWhitening::from_fisher(&f).unwrap();
+        assert!(w.spectrum[0] > w.spectrum[1]);
+        assert!(w.residual < 1e-10);
+        assert!((w.scale * w.scale - 5.625).abs() < 1e-12);
+        assert!((w.transform[0][1] - w.transform[1][0]).abs() < 1e-12);
+        assert!(ActionFisherWhitening::from_fisher(&[vec![1.0, 2.0], vec![2.0, 4.0]]).is_err());
+    }
+
+    #[test]
+    fn action_fisher_whitening_uses_train_only_and_preserves_zero_history() {
+        use crate::behavioural::{ContinuousFeature, codebook::street_id};
+        let mut data = dataset();
+        // Vary pre-action contexts to supply independent predictive directions.
+        // The original constant-context fixture has rank one and must not be
+        // silently regularized into an invertible matrix.
+        for (i, hand) in data.hands.iter_mut().enumerate() {
+            let pot = [2.0_f32, 9.0, 40.0, 7.0, 120.0, 21.0, 15.0, 5.0, 80.0][i];
+            hand.continuous[0][ContinuousFeature::PotBb as usize] = pot;
+            hand.continuous[0][ContinuousFeature::CommittedThisHandBb as usize] = pot / 2.0;
+            hand.continuous[0][ContinuousFeature::AmountOverPot as usize] =
+                if i.is_multiple_of(2) { 0.0 } else { 5.0 / pot };
+            hand.categorical_without_subject[0][0] = i64::from(street_id(
+                [Street::Flop, Street::Turn, Street::River][i % 3],
+            ));
+        }
+        let partitions = DatasetPartitions::canonical_for_test(&data);
+        let episode = TrainingEpisodeConfig::new(3, 3).unwrap();
+        let mut t = trainer();
+        let mut seen = Vec::new();
+        let mut provider =
+            |_: u64, hand: &crate::behavioural::HandId, _: u32| -> Result<_, &'static str> {
+                seen.push(hand.as_str().to_owned());
+                Ok(decision(600).1)
+            };
+        for _ in 0..100 {
+            t.train_blueprint_epoch(&data, &[42], &partitions, episode, &mut provider)
+                .unwrap();
+        }
+        seen.clear();
+        let before = t.model_id().unwrap();
+        let report = t
+            .diagnose_action_fisher_whitening(
+                &data,
+                &partitions,
+                2,
+                &mut |_: u64,
+                      hand: &crate::behavioural::HandId,
+                      _: u32|
+                 -> Result<_, &'static str> {
+                    seen.push(hand.as_str().to_owned());
+                    Ok(decision(600).1)
+                },
+            )
+            .unwrap();
+        assert_eq!(&seen[..6], &["h0", "h1", "h2", "h3", "h4", "h5"]);
+        assert!(!seen.iter().any(|s| s == "h7" || s == "h8"));
+        assert_eq!(
+            report["predictive_action_fisher_at_z0"]["train"]["decisions"],
+            json!(6)
+        );
+        assert_eq!(
+            report["predictive_action_fisher_at_z0"]["validation"]["decisions"],
+            json!(1)
+        );
+        let steps = report["subjects"][0]["trajectory"].as_array().unwrap();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(
+            steps[0]["reference"]["profile"],
+            steps[0]["whitened"]["profile"]
+        );
+        assert_eq!(
+            steps[0]["reference"]["validation"],
+            steps[0]["whitened"]["validation"]
+        );
+        assert_eq!(steps[1]["hand_index"], json!(4));
+        assert_eq!(steps[2]["hand_index"], json!(5));
+        assert_eq!(t.model_id().unwrap(), before);
+        assert_eq!(t.completed_epochs(), (100, 0, 0));
+    }
+
+    #[test]
+    fn canonical_isotropic_update_commutes_with_rotation() {
+        let config = BaselineAdaptationConfig::new(1.0, 0.1).unwrap();
+        let g = [3.0, 4.0];
+        let rotated = [-4.0, 3.0];
+        let a = canonical_isotropic_delta(&g, 2.0, config).unwrap();
+        let b = canonical_isotropic_delta(&rotated, 2.0, config).unwrap();
+        assert!((a[0] - b[1]).abs() < 1e-14);
+        assert!((a[1] + b[0]).abs() < 1e-14);
+        assert!((a.iter().map(|x| x * x).sum::<f64>().sqrt() - 0.1).abs() < 1e-14);
+    }
+
+    #[test]
+    fn canonical_action_distance_is_symmetric_and_bounded() {
+        let p = [1.0, 0.0, 0.0, 0.0, 0.0];
+        let q = [0.0, 1.0, 0.0, 0.0, 0.0];
+        assert_eq!(canonical_action_distance_squared(&p, &p), 0.0);
+        assert_eq!(canonical_action_distance_squared(&p, &q), 8.0);
+        assert_eq!(
+            canonical_action_distance_squared(&p, &q),
+            canonical_action_distance_squared(&q, &p)
+        );
+    }
+
+    #[test]
+    fn canonical_speed_coordinate_change_preserves_trace_update() {
+        let f = vec![vec![10.0, 3.0], vec![3.0, 1.25]];
+        let w = ActionFisherWhitening::from_fisher(&f).unwrap();
+        let scale = w.scale;
+        let unit: Vec<Vec<f64>> = w
+            .transform
+            .iter()
+            .map(|row| row.iter().map(|x| x / scale).collect())
+            .collect();
+        let corrected = ActionFisherWhitening::congruence(&f, &unit).unwrap();
+        for (i, row) in corrected.iter().enumerate() {
+            for (j, &v) in row.iter().enumerate() {
+                assert!((v - if i == j { 1.0 } else { 0.0 }).abs() < 1e-10);
+            }
+        }
+        let g: f64 = 0.3;
+        let p: f64 = 1.2;
+        let lr: f64 = 0.2;
+        let cap: f64 = 0.1;
+        let old = (-lr * g / p).clamp(-cap, cap) * scale;
+        let new = (-lr * (g / scale) / (p / (scale * scale))).clamp(-cap * scale, cap * scale);
+        assert!((old - new).abs() < 1e-14);
+    }
+
+    #[test]
+    fn canonical_speed_preserves_model_and_uses_identical_support() {
+        use crate::behavioural::{ContinuousFeature, codebook::street_id};
+        let mut data = dataset();
+        for (i, hand) in data.hands.iter_mut().enumerate() {
+            let pot = [2.0_f32, 9.0, 40.0, 7.0, 120.0, 21.0, 15.0, 5.0, 80.0][i];
+            hand.continuous[0][ContinuousFeature::PotBb as usize] = pot;
+            hand.continuous[0][ContinuousFeature::CommittedThisHandBb as usize] = pot / 2.0;
+            hand.continuous[0][ContinuousFeature::AmountOverPot as usize] =
+                if i.is_multiple_of(2) { 0.0 } else { 5.0 / pot };
+            hand.categorical_without_subject[0][0] = i64::from(street_id(
+                [Street::Flop, Street::Turn, Street::River][i % 3],
+            ));
+        }
+        let partitions = DatasetPartitions::canonical_for_test(&data);
+        let episode = TrainingEpisodeConfig::new(3, 3).unwrap();
+        let mut t = trainer();
+        let mut seen = Vec::new();
+        let mut provider =
+            |_: u64, hand: &crate::behavioural::HandId, _: u32| -> Result<_, &'static str> {
+                seen.push(hand.as_str().to_owned());
+                Ok(decision(600).1)
+            };
+        for _ in 0..100 {
+            t.train_blueprint_epoch(&data, &[42], &partitions, episode, &mut provider)
+                .unwrap();
+        }
+        seen.clear();
+        let before = t.model_id().unwrap();
+        let report = t
+            .diagnose_canonical_latent_speed(
+                &data,
+                &partitions,
+                2,
+                &mut |_: u64,
+                      hand: &crate::behavioural::HandId,
+                      _: u32|
+                 -> Result<_, &'static str> {
+                    seen.push(hand.as_str().to_owned());
+                    Ok(decision(600).1)
+                },
+            )
+            .unwrap();
+        assert_eq!(&seen[..6], &["h0", "h1", "h2", "h3", "h4", "h5"]);
+        assert!(!seen.iter().any(|s| s == "h7" || s == "h8"));
+        assert_eq!(report["train_decisions"], json!(6));
+        assert_eq!(report["validation_decisions"], json!(1));
+        assert_eq!(report["policies"].as_array().unwrap().len(), 14);
+        let trajectory = report["subjects"][0]["trajectory"].as_array().unwrap();
+        assert_eq!(trajectory.len(), 3);
+        for step in trajectory {
+            let policies = step["policies"].as_array().unwrap();
+            assert_eq!(policies.len(), 15);
+            assert!(
+                policies
+                    .iter()
+                    .all(|r| r["validation"]["decisions"] == json!(1))
+            );
+        }
+        assert_eq!(trajectory[1]["hand_index"], json!(4));
+        assert_eq!(trajectory[2]["hand_index"], json!(5));
+        assert_eq!(t.model_id().unwrap(), before);
+        assert_eq!(t.completed_epochs(), (100, 0, 0));
     }
 
     #[test]

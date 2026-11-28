@@ -910,6 +910,29 @@ fn evaluate_blueprint_cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn diagnose_action_fisher_whitening_cli(args: &[String]) -> Result<(), String> {
+    use lechiffre::datasets::behaviour_parquet_loader::HierarchicalTrainer;
+    if args.len() != 7 {
+        return Err("usage: --diagnose-action-fisher-whitening <checkpoint.json> <parquet-dir> <manifest.json> <hands> <new-report.json>".into());
+    }
+    if std::path::Path::new(&args[6]).exists() {
+        return Err("report already exists".into());
+    }
+    let hands = args[5].parse::<usize>().map_err(|_| "invalid hands")?;
+    let trainer = HierarchicalTrainer::load_checkpoint(&args[2]).map_err(|e| e.to_string())?;
+    let dataset = BehaviourParquetDataset::open(&args[3]).map_err(|e| e.to_string())?;
+    let partitions = load_verified_partitions(&dataset, &args[4])?;
+    let result = trainer
+        .diagnose_action_fisher_whitening(
+            &dataset,
+            &partitions,
+            hands,
+            &mut replay_provider(&dataset),
+        )
+        .map_err(|e| e.to_string())?;
+    commit_new_json(std::path::Path::new(&args[6]), &result)
+}
+
 fn benchmark_personalization_trajectory(args: &[String]) -> Result<(), String> {
     use lechiffre::datasets::behaviour_parquet_loader::HierarchicalTrainer;
     if args.len() != 7 {
@@ -980,6 +1003,29 @@ fn benchmark_personalization_trajectory(args: &[String]) -> Result<(), String> {
     });
     commit_new_json(std::path::Path::new(&args[6]), &result)?;
     Ok(())
+}
+
+fn diagnose_canonical_latent_speed_cli(args: &[String]) -> Result<(), String> {
+    use lechiffre::datasets::behaviour_parquet_loader::HierarchicalTrainer;
+    if args.len() != 7 {
+        return Err("usage: --diagnose-canonical-latent-speed <checkpoint.json> <parquet-dir> <manifest.json> <hands> <new-report.json>".into());
+    }
+    if std::path::Path::new(&args[6]).exists() {
+        return Err("report already exists".into());
+    }
+    let hands = args[5].parse::<usize>().map_err(|_| "invalid hands")?;
+    let trainer = HierarchicalTrainer::load_checkpoint(&args[2]).map_err(|e| e.to_string())?;
+    let dataset = BehaviourParquetDataset::open(&args[3]).map_err(|e| e.to_string())?;
+    let partitions = load_verified_partitions(&dataset, &args[4])?;
+    let result = trainer
+        .diagnose_canonical_latent_speed(
+            &dataset,
+            &partitions,
+            hands,
+            &mut replay_provider(&dataset),
+        )
+        .map_err(|e| e.to_string())?;
+    commit_new_json(std::path::Path::new(&args[6]), &result)
 }
 
 fn benchmark_history_budgets(arg: &str) -> Result<Vec<usize>, String> {
@@ -1407,9 +1453,13 @@ async fn main() {
     }
     if args.len() > 1 {
         let result = match args[1].as_str() {
+            "--diagnose-action-fisher-whitening" => {
+                Some(diagnose_action_fisher_whitening_cli(&args))
+            }
             "--benchmark-personalization-trajectory" => {
                 Some(benchmark_personalization_trajectory(&args))
             }
+            "--diagnose-canonical-latent-speed" => Some(diagnose_canonical_latent_speed_cli(&args)),
             "--train-behavioural" => Some(train_hierarchical(&args)),
             "--resume-behavioural" => Some(resume_hierarchical(&args)),
             "--evaluate-behavioural" => Some(evaluate_hierarchical(&args)),

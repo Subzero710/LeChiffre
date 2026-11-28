@@ -2309,6 +2309,53 @@ impl NeuralBehaviourGenerator {
         Ok((-p.ln(), input[GENERATOR_CONTEXT_WIDTH..].to_vec()))
     }
 
+    /// Exact predictive action scores: for every legal action return its
+    /// model probability and gradient of log p(a | C, Z). No observed-action
+    /// weighting, sampling, sizing or timing gradient enters these scores.
+    pub(crate) fn predictive_action_scores_encoded(
+        &self,
+        profile: &BehaviourProfile,
+        observation: &GeneratorObservation,
+        legal: &LegalActionSpace,
+    ) -> Result<Vec<(f64, Vec<f64>)>, GeneratorError> {
+        // Validate the stored row, but only pre-action context and legality
+        // enter the predictive distribution or its derivative.
+        observation.validated_facts(*legal)?;
+        let pass = self.forward_features(
+            profile,
+            encoded_context_features(
+                observation.street,
+                observation.actor_position,
+                &observation.context_values,
+                &observation.context_present,
+            ),
+            *legal,
+        )?;
+        let mut scores = Vec::new();
+        for kind in KINDS {
+            if !legal.allowed(kind) {
+                continue;
+            }
+            let k = usize::from(action_id(kind));
+            let p = pass.probabilities[k];
+            if !p.is_finite() || p <= 0.0 {
+                return Err(GeneratorError::InvalidProbabilityMass);
+            }
+            let mut delta = pass.probabilities.map(|x| -x);
+            delta[k] += 1.0;
+            let mut state = self.parameters.action.backward(&pass.state, &delta, None);
+            for (g, &v) in state.iter_mut().zip(&pass.state) {
+                *g *= 1.0 - v * v;
+            }
+            let input = self.parameters.state.backward(&pass.input, &state, None);
+            if input.iter().any(|x| !x.is_finite()) {
+                return Err(GeneratorError::NonFiniteGradient);
+            }
+            scores.push((p, input[GENERATOR_CONTEXT_WIDTH..].to_vec()));
+        }
+        Ok(scores)
+    }
+
     /// Forward-only joint NLL for Monte Carlo validation. Never computes dL/dZ
     /// or model gradients; use evaluate_observation_encoded for Z1 adaptation.
     pub fn score_observation_encoded(
@@ -2319,6 +2366,27 @@ impl NeuralBehaviourGenerator {
     ) -> Result<ScoringLoss, GeneratorError> {
         self.score_observation_with_probabilities_encoded(profile, observation, legal)
             .map(|(loss, _)| loss)
+    }
+
+    /// Action-only predictive distribution, without scoring sizing or timing.
+    pub(crate) fn predictive_action_probabilities_encoded(
+        &self,
+        profile: &BehaviourProfile,
+        observation: &GeneratorObservation,
+        legal: &LegalActionSpace,
+    ) -> Result<[f64; ACTION_COUNT], GeneratorError> {
+        observation.validated_facts(*legal)?;
+        let pass = self.forward_features(
+            profile,
+            encoded_context_features(
+                observation.street,
+                observation.actor_position,
+                &observation.context_values,
+                &observation.context_present,
+            ),
+            *legal,
+        )?;
+        Ok(pass.probabilities)
     }
 
     /// The same forward pass also exposes its pre-action distribution for accuracy.
@@ -2832,6 +2900,59 @@ mod tests {
         ] {
             assert!((a - b).abs() < 1e-12, "{a} vs {b}");
         }
+    }
+
+    #[test]
+    fn predictive_action_scores_use_all_legal_actions_and_not_observed_action() {
+        let context = ctx();
+        let (context_values, context_present) = encode_context(&context);
+        let mut observation = GeneratorObservation {
+            street: context.street,
+            actor_position: context.actor_position,
+            context_values,
+            context_present,
+            observed: observed_bet(5.0),
+        };
+        let g = model();
+        let z = profile();
+        let scores = g
+            .predictive_action_scores_encoded(&z, &observation, &legal())
+            .unwrap();
+        assert_eq!(scores.len(), 2); // Check, Bet, in action code order.
+        assert!((scores.iter().map(|(p, _)| p).sum::<f64>() - 1.0).abs() < 1e-12);
+        for i in 0..2 {
+            assert!(scores.iter().map(|(p, v)| p * v[i]).sum::<f64>().abs() < 1e-12);
+            let mut plus = z.as_slice().to_vec();
+            let mut minus = plus.clone();
+            plus[i] += 0.001;
+            minus[i] -= 0.001;
+            let width = f64::from(plus[i]) - f64::from(minus[i]);
+            let plus = g.latent_config().profile(plus).unwrap();
+            let minus = g.latent_config().profile(minus).unwrap();
+            let p = g.predict(&plus, &context, &legal()).unwrap();
+            let m = g.predict(&minus, &context, &legal()).unwrap();
+            for (slot, kind) in [ActionKind::Check, ActionKind::Bet].into_iter().enumerate() {
+                let numeric =
+                    (p.action_probability(kind).ln() - m.action_probability(kind).ln()) / width;
+                assert!((numeric - scores[slot].1[i]).abs() < 1e-5);
+            }
+        }
+        observation.observed = ObservedAction::from_exact(
+            &context,
+            ExactAction {
+                kind: ActionKind::Check,
+                is_all_in: false,
+                amount_added_bb: 0.0,
+                highest_bet_after_bb: 0.0,
+                decision_time_ms: Some(900),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            scores,
+            g.predictive_action_scores_encoded(&z, &observation, &legal())
+                .unwrap()
+        );
     }
 
     #[test]
