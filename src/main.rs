@@ -910,6 +910,78 @@ fn evaluate_blueprint_cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn benchmark_personalization_trajectory(args: &[String]) -> Result<(), String> {
+    use lechiffre::datasets::behaviour_parquet_loader::HierarchicalTrainer;
+    if args.len() != 7 {
+        return Err("usage: --benchmark-personalization-trajectory <checkpoint.json> <parquet-dir> <manifest.json> <hands> <new-report.json>".into());
+    }
+    if std::path::Path::new(&args[6]).exists() {
+        return Err(format!("benchmark report already exists: {}", args[6]));
+    }
+    let hands = args[5]
+        .parse::<usize>()
+        .map_err(|_| "hands must be a positive integer")?;
+    if hands == 0 {
+        return Err("hands must be a positive integer".into());
+    }
+    let trainer = HierarchicalTrainer::load_checkpoint(&args[2]).map_err(|e| e.to_string())?;
+    let (blueprint, personalization, momentary) = trainer.completed_epochs();
+    if personalization != 0 || momentary != 0 {
+        return Err("trajectory benchmark requires a Blueprint-only checkpoint".into());
+    }
+    let dataset = BehaviourParquetDataset::open(&args[3]).map_err(|e| e.to_string())?;
+    let partitions = load_verified_partitions(&dataset, &args[4])?;
+    let model_id = trainer.model_id().map_err(|e| e.to_string())?;
+    let reference = trainer
+        .evaluate_blueprint(&dataset, &partitions, &mut replay_provider(&dataset))
+        .map_err(|e| e.to_string())?;
+    let reports = trainer
+        .evaluate_personalization_trajectory(
+            &dataset,
+            &partitions,
+            hands,
+            &mut replay_provider(&dataset),
+        )
+        .map_err(|e| e.to_string())?;
+    if reports.first() != Some(&reference)
+        || reports.iter().any(|report| {
+            report.decisions != reference.decisions
+                || report.wager_decisions != reference.wager_decisions
+        })
+    {
+        return Err("trajectory reference or evaluation coverage changed".into());
+    }
+    if trainer.model_id().map_err(|e| e.to_string())? != model_id {
+        return Err("shared model changed during trajectory evaluation".into());
+    }
+    let rows = reports
+        .iter()
+        .enumerate()
+        .map(|(n, report)| {
+            let row = personalization_report_value(report, n);
+            println!("{row}");
+            row
+        })
+        .collect::<Vec<_>>();
+    let result = serde_json::json!({
+        "format":"lechiffre.behavioural.personalization-trajectory.v1",
+        "partition":"validation",
+        "model_id":model_id,
+        "dataset_fingerprint":dataset.dataset_fingerprint(),
+        "manifest_fingerprint":partitions.manifest_fingerprint(),
+        "legality_fingerprint":dataset.legality_fingerprint().map_err(|e| e.to_string())?,
+        "subject_ids":trainer.training_subjects(),
+        "epochs":{"blueprint":blueprint,"personalization":personalization,"momentary":momentary},
+        "ordering":"ingestion_not_verified_chronological",
+        "history":"prefixes_of_one_fixed_latest_exploitable_train_window_per_subject",
+        "window_hands":hands,
+        "reference":blueprint_report_value(&reference),
+        "reports":rows,
+    });
+    commit_new_json(std::path::Path::new(&args[6]), &result)?;
+    Ok(())
+}
+
 fn benchmark_history_budgets(arg: &str) -> Result<Vec<usize>, String> {
     let histories = arg
         .split(',')
@@ -923,6 +995,40 @@ fn benchmark_history_budgets(arg: &str) -> Result<Vec<usize>, String> {
         return Err("history budgets must start at zero and increase strictly".into());
     }
     Ok(histories)
+}
+
+/// Experimental diagnostics only; no model or optimizer checkpoint is written.
+fn diagnose_personalization_cli(args: &[String]) -> Result<(), String> {
+    use lechiffre::datasets::behaviour_parquet_loader::HierarchicalTrainer;
+    if args.len() != 9 {
+        return Err("usage: --diagnose-personalization <checkpoint.json> <parquet-dir> <manifest.json> <history> <iterations> <learning-rate> <new-report.json>".into());
+    }
+    if std::path::Path::new(&args[8]).exists() {
+        return Err(format!("report already exists: {}", args[8]));
+    }
+    let history = args[5].parse::<usize>().map_err(|_| "invalid history")?;
+    let iterations = args[6].parse::<usize>().map_err(|_| "invalid iterations")?;
+    let learning_rate = args[7]
+        .parse::<f64>()
+        .map_err(|_| "invalid learning rate")?;
+    if history == 0 || iterations == 0 || !learning_rate.is_finite() || learning_rate <= 0.0 {
+        return Err("history, iterations and learning rate must be positive and finite".into());
+    }
+    let trainer = HierarchicalTrainer::load_checkpoint(&args[2]).map_err(|e| e.to_string())?;
+    let dataset = BehaviourParquetDataset::open(&args[3]).map_err(|e| e.to_string())?;
+    let partitions = load_verified_partitions(&dataset, &args[4])?;
+    let result = trainer
+        .diagnose_personalization(
+            &dataset,
+            &partitions,
+            history,
+            iterations,
+            learning_rate,
+            &mut replay_provider(&dataset),
+        )
+        .map_err(|e| e.to_string())?;
+    commit_new_json(std::path::Path::new(&args[8]), &result)?;
+    Ok(())
 }
 
 /// Isolate the effect of Z1 adaptation at fixed shared parameters.
@@ -1301,11 +1407,15 @@ async fn main() {
     }
     if args.len() > 1 {
         let result = match args[1].as_str() {
+            "--benchmark-personalization-trajectory" => {
+                Some(benchmark_personalization_trajectory(&args))
+            }
             "--train-behavioural" => Some(train_hierarchical(&args)),
             "--resume-behavioural" => Some(resume_hierarchical(&args)),
             "--evaluate-behavioural" => Some(evaluate_hierarchical(&args)),
             "--evaluate-blueprint" => Some(evaluate_blueprint_cli(&args)),
             "--benchmark-personalization" => Some(benchmark_personalization(&args)),
+            "--diagnose-personalization" => Some(diagnose_personalization_cli(&args)),
             "--benchmark-behavioural" => Some(benchmark_hierarchical(&args)),
             "--export-sizing-reference-train" => Some(export_sizing_reference_train(&args)),
             "--export-sizing-diagnostic" => Some(export_sizing_diagnostic(&args)),
@@ -1435,6 +1545,12 @@ async fn main() {
 #[cfg(test)]
 mod hierarchical_cli_tests {
     use super::*;
+
+    #[test]
+    fn personalization_diagnostic_requires_explicit_arguments() {
+        let args = ["lechiffre", "--diagnose-personalization"].map(str::to_owned);
+        assert!(diagnose_personalization_cli(&args).is_err());
+    }
 
     #[test]
     fn hand_split_manifest_refuses_overwriting_an_existing_file() {

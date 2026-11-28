@@ -1705,6 +1705,7 @@ fn backprop_encoded(
         to_call,
         gradients,
         products,
+        None,
     )
 }
 
@@ -1729,6 +1730,7 @@ fn loss_gradients_features(
         to_call,
         Some(&mut gradients),
         None,
+        None,
     )?;
     Ok((loss, gradients))
 }
@@ -1744,6 +1746,7 @@ fn backprop_features(
     to_call: f32,
     mut grads: Option<&mut Gradients>,
     mut products: Option<&mut MatrixProducts>,
+    mut components: Option<&mut [Vec<f64>; 3]>,
 ) -> Result<TrainingLoss, GeneratorError> {
     let forward = model.forward_features(profile, encoded, legal)?;
     let k = usize::from(action_id(action.kind));
@@ -1766,6 +1769,12 @@ fn backprop_features(
             grads.as_deref_mut().map(|g| &mut g.action),
         ),
     );
+
+    if let Some(parts) = components.as_deref_mut() {
+        parts[0] = state_gradient.clone();
+        parts[1] = vec![0.0; forward.state.len()];
+        parts[2] = vec![0.0; forward.state.len()];
+    }
 
     let amount = match action.kind {
         ActionKind::Fold | ActionKind::Check => 0.0,
@@ -1793,6 +1802,9 @@ fn backprop_features(
             &grad,
             grads.as_deref_mut().map(|g| &mut g.sizing),
         );
+        if let Some(parts) = components.as_deref_mut() {
+            parts[1] = prev[..forward.state.len()].to_vec();
+        }
         add(&mut state_gradient, &prev[..forward.state.len()]);
     }
 
@@ -1820,7 +1832,22 @@ fn backprop_features(
             &grad,
             grads.as_deref_mut().map(|g| &mut g.timing),
         );
+        if let Some(parts) = components.as_deref_mut() {
+            parts[2] = prev[..forward.state.len()].to_vec();
+        }
         add(&mut state_gradient, &prev[..forward.state.len()]);
+    }
+    if let Some(parts) = components {
+        for part in parts {
+            for (g, &s) in part.iter_mut().zip(&forward.state) {
+                *g *= 1.0 - s * s;
+            }
+            let input = model.parameters.state.backward(&forward.input, part, None);
+            *part = input[GENERATOR_CONTEXT_WIDTH..].to_vec();
+            if part.iter().any(|x| !x.is_finite()) {
+                return Err(GeneratorError::NonFiniteGradient);
+            }
+        }
     }
     for (g, &s) in state_gradient.iter_mut().zip(&forward.state) {
         *g *= 1.0 - s * s;
@@ -2215,6 +2242,71 @@ impl NeuralBehaviourGenerator {
         legal: &LegalActionSpace,
     ) -> Result<TrainingLoss, GeneratorError> {
         backprop_encoded(self, profile, observation, *legal, None, None)
+    }
+
+    /// Diagnostic only: exact separate action, sizing and timing derivatives at fixed G.
+    pub(crate) fn diagnostic_component_gradients(
+        &self,
+        profile: &BehaviourProfile,
+        observation: &GeneratorObservation,
+        legal: &LegalActionSpace,
+    ) -> Result<[Vec<f64>; 3], GeneratorError> {
+        let (stack, to_call) = observation.validated_facts(*legal)?;
+        let mut parts = [Vec::new(), Vec::new(), Vec::new()];
+        backprop_features(
+            self,
+            profile,
+            encoded_context_features(
+                observation.street,
+                observation.actor_position,
+                &observation.context_values,
+                &observation.context_present,
+            ),
+            *legal,
+            &observation.observed,
+            stack,
+            to_call,
+            None,
+            None,
+            Some(&mut parts),
+        )?;
+        Ok(parts)
+    }
+
+    /// Action-only likelihood and latent derivative; no sizing/timing inference.
+    pub(crate) fn diagnostic_action_gradient(
+        &self,
+        profile: &BehaviourProfile,
+        observation: &GeneratorObservation,
+        legal: &LegalActionSpace,
+    ) -> Result<(f64, Vec<f64>), GeneratorError> {
+        observation.validated_facts(*legal)?;
+        let pass = self.forward_features(
+            profile,
+            encoded_context_features(
+                observation.street,
+                observation.actor_position,
+                &observation.context_values,
+                &observation.context_present,
+            ),
+            *legal,
+        )?;
+        let k = usize::from(action_id(observation.observed.kind));
+        let p = pass.probabilities[k];
+        if !p.is_finite() || p <= 0.0 {
+            return Err(GeneratorError::InvalidProbabilityMass);
+        }
+        let mut delta = pass.probabilities;
+        delta[k] -= 1.0;
+        let mut state = self.parameters.action.backward(&pass.state, &delta, None);
+        for (g, &v) in state.iter_mut().zip(&pass.state) {
+            *g *= 1.0 - v * v;
+        }
+        let input = self.parameters.state.backward(&pass.input, &state, None);
+        if input.iter().any(|x| !x.is_finite()) {
+            return Err(GeneratorError::NonFiniteGradient);
+        }
+        Ok((-p.ln(), input[GENERATOR_CONTEXT_WIDTH..].to_vec()))
     }
 
     /// Forward-only joint NLL for Monte Carlo validation. Never computes dL/dZ
@@ -2739,6 +2831,60 @@ mod tests {
             (score.timing, with_gradients.timing),
         ] {
             assert!((a - b).abs() < 1e-12, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn diagnostic_component_derivatives_match_joint_and_finite_differences() {
+        let context = ctx();
+        let (context_values, context_present) = encode_context(&context);
+        let observation = GeneratorObservation {
+            street: context.street,
+            actor_position: context.actor_position,
+            context_values,
+            context_present,
+            observed: observed_bet(5.0),
+        };
+        let g = model();
+        let z = profile();
+        let parts = g
+            .diagnostic_component_gradients(&z, &observation, &legal())
+            .unwrap();
+        let full = g
+            .evaluate_observation_encoded(&z, &observation, &legal())
+            .unwrap();
+        let (action, action_grad) = g
+            .diagnostic_action_gradient(&z, &observation, &legal())
+            .unwrap();
+        assert_eq!(action, full.action);
+        assert_eq!(action_grad, parts[0]);
+        for (i, &joint) in full.latent_gradient.iter().enumerate() {
+            let sum = parts.iter().map(|v| v[i]).sum::<f64>();
+            assert!((sum - f64::from(joint)).abs() <= 1e-6 * (1.0 + sum.abs()));
+            let mut plus = z.as_slice().to_vec();
+            let mut minus = plus.clone();
+            plus[i] += 0.001;
+            minus[i] -= 0.001;
+            let width = f64::from(plus[i]) - f64::from(minus[i]);
+            let plus = g.latent_config().profile(plus).unwrap();
+            let minus = g.latent_config().profile(minus).unwrap();
+            let a = g
+                .score_observation_encoded(&plus, &observation, &legal())
+                .unwrap();
+            let b = g
+                .score_observation_encoded(&minus, &observation, &legal())
+                .unwrap();
+            for (j, (hi, lo)) in [
+                (a.action, b.action),
+                (a.sizing, b.sizing),
+                (a.timing, b.timing),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let numeric = (hi - lo) / width;
+                assert!((numeric - parts[j][i]).abs() <= 1e-3 * (1.0 + numeric.abs()));
+            }
         }
     }
 

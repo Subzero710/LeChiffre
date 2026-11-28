@@ -891,6 +891,332 @@ impl HierarchicalTrainer {
         Ok(state.baseline().clone())
     }
 
+    /// Read-only diagnostic: compare the deployed online update with direct
+    /// latent fitting. All fitting uses Train; Validation is scored afterwards.
+    pub fn diagnose_personalization<P: ExactLegalityProvider>(
+        &self,
+        dataset: &BehaviourParquetDataset,
+        partitions: &DatasetPartitions,
+        history: usize,
+        iterations: usize,
+        learning_rate: f64,
+        provider: &mut P,
+    ) -> Result<Value, HierarchicalTrainingError> {
+        use crate::behavioural::FeaturizedHand;
+        if history == 0 || iterations == 0 || !learning_rate.is_finite() || learning_rate <= 0.0 {
+            return Err(HierarchicalTrainingError::InvalidConfiguration);
+        }
+        self.check_evaluation_dataset(dataset, partitions)?;
+        selected_subjects(dataset, &self.last_subjects)?;
+        let adapter = PlayerBaselineAdapter::new(self.blueprint.clone(), self.baseline_config)?;
+        let z0 = self.blueprint.centre();
+        let dim = z0.dimension();
+        let mut results = Vec::new();
+        for &id in &self.last_subjects {
+            let mut train: Vec<(u64, FeaturizedHand)> = Vec::new();
+            let mut validation = Vec::new();
+            for membership in &dataset.subjects[&id] {
+                let hand = &dataset.hands[membership.hand_slot];
+                if partitions.contains_train(hand.hand_index) {
+                    let observed = hand.materialize(membership.subject_position);
+                    if subject_decisions(&observed).next().is_some() {
+                        train.push((hand.hand_index, observed));
+                    }
+                } else if partitions
+                    .contains_evaluation(EvaluationPartition::Validation, hand.hand_index)
+                {
+                    validation.push((
+                        hand.hand_index,
+                        hand.materialize(membership.subject_position),
+                    ));
+                }
+            }
+            train.sort_unstable_by_key(|(index, _)| *index);
+            if train.len() < history {
+                return Err(HierarchicalTrainingError::InsufficientHistory {
+                    subject: id,
+                    required: history,
+                    available: train.len(),
+                });
+            }
+            let mut seen = HashSet::new();
+            let mut train_rows = Vec::new();
+            let mut train_weights = Vec::new();
+            let mut support_start = None;
+            let mut online = adapter.initialize_player();
+            let mut trajectory = Vec::new();
+            for (i, (hand_index, hand)) in train.iter().enumerate() {
+                let mut rows = Vec::new();
+                for row in subject_decisions(hand) {
+                    let sequence = hand.sequence_indexes()[row];
+                    if !seen.insert((*hand_index, sequence)) {
+                        return Err(HierarchicalTrainingError::DuplicateQueryDecision {
+                            hand_index: *hand_index,
+                            subject_id: id,
+                            sequence_index: sequence,
+                        });
+                    }
+                    rows.push((
+                        decode_decision(hand, row)?,
+                        lookup(provider, id, hand, row)?,
+                    ));
+                }
+                if i == train.len() - history {
+                    support_start = Some(train_rows.len());
+                }
+                if i >= train.len() - history {
+                    let before = online.baseline().profile().clone();
+                    let mut parts: [Vec<f64>; 3] = std::array::from_fn(|_| vec![0.0; dim]);
+                    for (observation, legal) in &rows {
+                        let g = self.generator.diagnostic_component_gradients(
+                            &before,
+                            observation,
+                            legal,
+                        )?;
+                        for (sum, values) in parts.iter_mut().zip(g) {
+                            for (a, b) in sum.iter_mut().zip(values) {
+                                *a += b / rows.len() as f64;
+                            }
+                        }
+                    }
+                    let report =
+                        adapter.adapt_hand(&mut online, &self.generator, *hand_index, &rows)?;
+                    let delta: Vec<f64> = online
+                        .baseline()
+                        .profile()
+                        .as_slice()
+                        .iter()
+                        .zip(before.as_slice())
+                        .map(|(&a, &b)| f64::from(a) - f64::from(b))
+                        .collect();
+                    trajectory.push(json!({
+                        "hand_index": hand_index, "decisions": rows.len(),
+                        "observed_hands": report.observed_hands,
+                        "mean_gradients": parts, "actual_delta_z": delta,
+                        "uncertainty_std_after": online.baseline().uncertainty_std(),
+                        "mean_nll_before": report.mean_nll_before,
+                        "rms_step": report.mean_step_norm,
+                    }));
+                }
+                train_weights.extend(std::iter::repeat_n(1.0 / rows.len() as f64, rows.len()));
+                train_rows.extend(rows);
+            }
+            let start = support_start.ok_or(HierarchicalTrainingError::EmptyTraining)?;
+            let support = &train_rows[start..];
+            let weights = &train_weights[start..];
+            let (joint, joint_fit) =
+                self.fit_diagnostic_latent(support, weights, false, iterations, learning_rate)?;
+            let (action, action_fit) =
+                self.fit_diagnostic_latent(support, weights, true, iterations, learning_rate)?;
+            let (all_train, all_fit) = self.fit_diagnostic_latent(
+                &train_rows,
+                &train_weights,
+                true,
+                iterations,
+                learning_rate,
+            )?;
+            let mut validation_rows = Vec::new();
+            for (hand_index, hand) in validation {
+                for row in subject_decisions(&hand) {
+                    let sequence = hand.sequence_indexes()[row];
+                    if !seen.insert((hand_index, sequence)) {
+                        return Err(HierarchicalTrainingError::DuplicateQueryDecision {
+                            hand_index,
+                            subject_id: id,
+                            sequence_index: sequence,
+                        });
+                    }
+                    validation_rows.push((
+                        decode_decision(&hand, row)?,
+                        lookup(provider, id, &hand, row)?,
+                    ));
+                }
+            }
+            if validation_rows.is_empty() {
+                return Err(HierarchicalTrainingError::EmptyEvaluationSubject(
+                    id,
+                    EvaluationPartition::Validation,
+                ));
+            }
+            let profiles = [
+                ("z0", z0),
+                ("online", online.baseline().profile()),
+                ("direct_joint_support", &joint),
+                ("direct_action_support", &action),
+                ("direct_action_all_train", &all_train),
+            ];
+            let mut scores = Vec::new();
+            for (name, z) in profiles {
+                scores.push(json!({
+                    "name": name, "profile": z.as_slice(),
+                    "support": self.diagnostic_profile_scores(support, z)?,
+                    "validation": self.diagnostic_profile_scores(&validation_rows, z)?,
+                }));
+            }
+            results.push(json!({
+                "subject": id, "train_hands": train.len(), "train_decisions": train_rows.len(),
+                "support_hands": history, "support_decisions": support.len(),
+                "online_trajectory": trajectory, "scores": scores,
+                "fits": {"direct_joint_support": joint_fit, "direct_action_support": action_fit,
+                    "direct_action_all_train": all_fit},
+            }));
+        }
+        Ok(json!({
+            "format": "lechiffre.behavioural.z1-diagnostic.v1",
+            "model_id": self.model_id()?, "dataset_fingerprint": dataset.dataset_fingerprint(),
+            "manifest_fingerprint": partitions.manifest_fingerprint(),
+            "legality_fingerprint": dataset.legality_fingerprint()?,
+            "support": "latest_exploitable_train_hands_per_subject",
+            "evaluation": "validation", "ordering": "ingestion_not_verified_chronological",
+            "history": history, "iterations": iterations, "learning_rate": learning_rate,
+            "optimizer": "full_batch_adam_in_prior_std_units_no_regularization",
+            "fit_weighting": "equal_weight_per_hand_mean_decision_nll",
+            "gradient_order": ["action", "sizing", "timing"],
+            "baseline_learning_rate": self.baseline_config.learning_rate(),
+            "baseline_max_step_prior_std": self.baseline_config.max_step_prior_std(),
+            "prior_std": self.blueprint.prior_std(), "subjects": results,
+        }))
+    }
+
+    /// Experimental optimization of Z only, with a predetermined iteration budget.
+    /// This is not the online adaptation algorithm and makes no convergence claim.
+    fn fit_diagnostic_latent(
+        &self,
+        rows: &[(GeneratorObservation, LegalActionSpace)],
+        weights: &[f64],
+        action_only: bool,
+        iterations: usize,
+        learning_rate: f64,
+    ) -> Result<(crate::behavioural::BehaviourProfile, Value), HierarchicalTrainingError> {
+        if rows.is_empty() {
+            return Err(HierarchicalTrainingError::EmptyTraining);
+        }
+        if weights.len() != rows.len() || weights.iter().any(|w| !w.is_finite() || *w <= 0.0) {
+            return Err(HierarchicalTrainingError::InvalidConfiguration);
+        }
+        let weight_sum = weights.iter().sum::<f64>();
+        if !weight_sum.is_finite() || weight_sum <= 0.0 {
+            return Err(HierarchicalTrainingError::InvalidConfiguration);
+        }
+        let centre = self.blueprint.centre();
+        let dim = centre.dimension();
+        let std = self.blueprint.prior_std();
+        let mut u = vec![0.0_f64; dim];
+        let mut m = vec![0.0_f64; dim];
+        let mut v = vec![0.0_f64; dim];
+        let mut trace = Vec::new();
+        let mut beta1_power = 1.0_f64;
+        let mut beta2_power = 1.0_f64;
+        for step in 0..=iterations {
+            let values = centre
+                .as_slice()
+                .iter()
+                .zip(std)
+                .zip(&u)
+                .map(|((&c, &s), &x)| (f64::from(c) + f64::from(s) * x) as f32)
+                .collect();
+            let z = self.generator.latent_config().profile(values)?;
+            let mut gradient = vec![0.0; dim];
+            let mut loss = 0.0;
+            for ((observation, legal), &weight) in rows.iter().zip(weights) {
+                let (nll, g) = if action_only {
+                    self.generator
+                        .diagnostic_action_gradient(&z, observation, legal)?
+                } else {
+                    let l = self
+                        .generator
+                        .evaluate_observation_encoded(&z, observation, legal)?;
+                    (
+                        l.total,
+                        l.latent_gradient.into_iter().map(f64::from).collect(),
+                    )
+                };
+                loss += nll * weight / weight_sum;
+                for ((sum, g), &s) in gradient.iter_mut().zip(g).zip(std) {
+                    *sum += g * f64::from(s) * weight / weight_sum;
+                }
+            }
+            let norm = gradient.iter().map(|g| g * g).sum::<f64>().sqrt();
+            if !loss.is_finite() || !norm.is_finite() {
+                return Err(HierarchicalTrainingError::NonFiniteUpdate);
+            }
+            trace.push(
+                json!({"iteration": step, "mean_hand_nll": loss, "gradient_l2_standardized": norm}),
+            );
+            if step == iterations {
+                return Ok((z, json!({"decisions": rows.len(), "trace": trace})));
+            }
+            beta1_power *= 0.9;
+            beta2_power *= 0.999;
+            for i in 0..dim {
+                m[i] = 0.9 * m[i] + 0.1 * gradient[i];
+                v[i] = 0.999 * v[i] + 0.001 * gradient[i] * gradient[i];
+                u[i] -= learning_rate * (m[i] / (1.0 - beta1_power))
+                    / ((v[i] / (1.0 - beta2_power)).sqrt() + 1e-8);
+            }
+        }
+        Err(HierarchicalTrainingError::InvalidConfiguration)
+    }
+
+    fn diagnostic_profile_scores(
+        &self,
+        rows: &[(GeneratorObservation, LegalActionSpace)],
+        profile: &crate::behavioural::BehaviourProfile,
+    ) -> Result<Value, HierarchicalTrainingError> {
+        if rows.is_empty() {
+            return Err(HierarchicalTrainingError::EmptyTraining);
+        }
+        let mut correct = 0usize;
+        let mut changed = 0usize;
+        let mut fixed = 0;
+        let mut broken = 0;
+        let mut tv = 0.0;
+        let mut action = 0.0;
+        let mut timing = 0.0;
+        let mut sizing = 0.0;
+        let mut wagers = 0usize;
+        let mut confusion = [[0usize; ACTION_COUNT]; ACTION_COUNT];
+        for (observation, legal) in rows {
+            let (loss, p) = self
+                .generator
+                .score_observation_with_probabilities_encoded(profile, observation, legal)?;
+            let (_, p0) = self
+                .generator
+                .score_observation_with_probabilities_encoded(
+                    self.blueprint.centre(),
+                    observation,
+                    legal,
+                )?;
+            let actual = usize::from(action_id(observation.observed.kind));
+            let pred = predicted_action(&p);
+            let base = predicted_action(&p0);
+            correct += usize::from(pred == actual);
+            changed += usize::from(pred != base);
+            fixed += usize::from(base != actual && pred == actual);
+            broken += usize::from(base == actual && pred != actual);
+            confusion[actual][pred] += 1;
+            tv += 0.5 * p.iter().zip(p0).map(|(a, b)| (a - b).abs()).sum::<f64>();
+            action += loss.action;
+            timing += loss.timing;
+            sizing += loss.sizing;
+            if matches!(
+                observation.observed.kind,
+                crate::behavioural::ActionKind::Bet | crate::behavioural::ActionKind::Raise
+            ) {
+                wagers += 1;
+            }
+        }
+        Ok(json!({
+            "decisions": rows.len(), "wagers": wagers, "correct": correct,
+            "accuracy": correct as f64 / rows.len() as f64,
+            "argmax_changed_vs_z0": changed, "wrong_to_right": fixed, "right_to_wrong": broken,
+            "mean_tv_vs_z0": tv / rows.len() as f64, "confusion_actual_predicted": confusion,
+            "action_nll": action / rows.len() as f64, "timing_nll": timing / rows.len() as f64,
+            "sizing_nll_given_wager": (wagers > 0).then(|| sizing / wagers as f64),
+            "joint_nll": (action + timing + sizing) / rows.len() as f64,
+        }))
+    }
+
     /// Score the population reference before A or personalization are trained.
     /// Use the final evaluation cohort for comparable stage-to-stage scores.
     pub fn evaluate_blueprint<P: ExactLegalityProvider>(
@@ -923,6 +1249,16 @@ impl HierarchicalTrainer {
         history_hands: usize,
         provider: &mut P,
     ) -> Result<PlayerBaseline, HierarchicalTrainingError> {
+        let train_history = self.evaluation_train_history(dataset, partitions, id)?;
+        self.personalize(id, &train_history, history_hands, provider)
+    }
+
+    fn evaluation_train_history(
+        &self,
+        dataset: &BehaviourParquetDataset,
+        partitions: &DatasetPartitions,
+        id: u64,
+    ) -> Result<Vec<(u64, crate::behavioural::FeaturizedHand)>, HierarchicalTrainingError> {
         let memberships = dataset
             .subjects
             .get(&id)
@@ -942,7 +1278,7 @@ impl HierarchicalTrainer {
         // Count actual exploitable hands, not memberships without decisions.
         train_history.retain(|(_, hand)| subject_decisions(hand).next().is_some());
         train_history.sort_unstable_by_key(|(index, _)| *index);
-        self.personalize(id, &train_history, history_hands, provider)
+        Ok(train_history)
     }
 
     /// Traverse the checkpoint cohort on exactly one partition. The visitor receives
@@ -1115,12 +1451,95 @@ impl HierarchicalTrainer {
         )
     }
 
+    /// Follow one fixed suffix of Train per subject, taking a snapshot after
+    /// each complete hand. Every snapshot is evaluated on the same Validation.
+    /// No shared model update, no Validation adaptation, no Test access.
+    pub fn evaluate_personalization_trajectory<P: ExactLegalityProvider>(
+        &self,
+        dataset: &BehaviourParquetDataset,
+        partitions: &DatasetPartitions,
+        hands: usize,
+        provider: &mut P,
+    ) -> Result<Vec<ReferenceValidationReport>, HierarchicalTrainingError> {
+        self.check_evaluation_dataset(dataset, partitions)?;
+        selected_subjects(dataset, &self.last_subjects)?;
+        if hands == 0 {
+            return Err(HierarchicalTrainingError::InvalidConfiguration);
+        }
+        let adapter = PlayerBaselineAdapter::new(self.blueprint.clone(), self.baseline_config)?;
+        let mut histories = HashMap::new();
+        let mut states = HashMap::new();
+        for &id in &self.last_subjects {
+            let mut history = self.evaluation_train_history(dataset, partitions, id)?;
+            if history.len() < hands {
+                return Err(HierarchicalTrainingError::InsufficientHistory {
+                    subject: id,
+                    required: hands,
+                    available: history.len(),
+                });
+            }
+            let start = history.len() - hands;
+            histories.insert(id, history.split_off(start));
+            states.insert(id, adapter.initialize_player());
+        }
+        let mut reports = Vec::new();
+        for n in 0..=hands {
+            if n > 0 {
+                for &id in &self.last_subjects {
+                    let (hand_index, hand) = &histories[&id][n - 1];
+                    let mut decisions = Vec::new();
+                    for row in subject_decisions(hand) {
+                        decisions.push((
+                            decode_decision(hand, row)?,
+                            lookup(provider, id, hand, row)?,
+                        ));
+                    }
+                    let state = states
+                        .get_mut(&id)
+                        .ok_or(HierarchicalTrainingError::UnknownSubject(id))?;
+                    adapter.adapt_hand(state, &self.generator, *hand_index, &decisions)?;
+                }
+            }
+            reports.push(self.evaluate_reference_with_profiles(
+                dataset,
+                partitions,
+                provider,
+                |id, _| Ok(states[&id].baseline().profile().clone()),
+            )?);
+        }
+        Ok(reports)
+    }
+
     fn evaluate_reference<P: ExactLegalityProvider>(
         &self,
         dataset: &BehaviourParquetDataset,
         partitions: &DatasetPartitions,
         history_hands: Option<usize>,
         provider: &mut P,
+    ) -> Result<ReferenceValidationReport, HierarchicalTrainingError> {
+        self.evaluate_reference_with_profiles(dataset, partitions, provider, |id, provider| {
+            match history_hands {
+                None => Ok(self.blueprint.centre().clone()),
+                Some(count) => Ok(self
+                    .evaluation_baseline(dataset, partitions, id, count, provider)?
+                    .profile()
+                    .clone()),
+            }
+        })
+    }
+
+    fn evaluate_reference_with_profiles<P: ExactLegalityProvider>(
+        &self,
+        dataset: &BehaviourParquetDataset,
+        partitions: &DatasetPartitions,
+        provider: &mut P,
+        mut profile_for: impl FnMut(
+            u64,
+            &mut P,
+        ) -> Result<
+            crate::behavioural::BehaviourProfile,
+            HierarchicalTrainingError,
+        >,
     ) -> Result<ReferenceValidationReport, HierarchicalTrainingError> {
         self.check_evaluation_dataset(dataset, partitions)?;
         selected_subjects(dataset, &self.last_subjects)?;
@@ -1132,13 +1551,7 @@ impl HierarchicalTrainer {
         let mut wagers = 0usize;
         let mut correct = 0usize;
         for &id in &self.last_subjects {
-            let profile = match history_hands {
-                None => self.blueprint.centre().clone(),
-                Some(count) => self
-                    .evaluation_baseline(dataset, partitions, id, count, provider)?
-                    .profile()
-                    .clone(),
-            };
+            let profile = profile_for(id, provider)?;
             let mut subject_count = 0usize;
             for membership in &dataset.subjects[&id] {
                 let hand = &dataset.hands[membership.hand_slot];
@@ -1613,6 +2026,23 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn direct_latent_diagnostic_uses_only_supplied_observations_and_keeps_model_fixed() {
+        let t = trainer();
+        let original = t.generator.parameters().clone();
+        let rows = [decision(600), decision(800)];
+        for action_only in [true, false] {
+            let (z, fit) = t
+                .fit_diagnostic_latent(&rows, &[0.5, 0.5], action_only, 3, 0.01)
+                .unwrap();
+            assert_eq!(z.dimension(), t.blueprint.centre().dimension());
+            assert_eq!(fit["trace"].as_array().unwrap().len(), 4);
+            let scores = t.diagnostic_profile_scores(&rows, &z).unwrap();
+            assert_eq!(scores["decisions"].as_u64(), Some(2));
+            assert_eq!(t.generator.parameters(), &original);
+        }
+    }
+
     fn decision(ms: u32) -> (GeneratorObservation, LegalActionSpace) {
         let mut context = [0.0_f32; PRE_ACTION_CONTEXT_WIDTH];
         context[0] = 10.0;
@@ -1987,6 +2417,49 @@ mod tests {
         );
         assert_eq!(trainer.analyzer_adam.checkpoint_value(), analyzer_optimizer);
         assert_eq!(trainer.noise.state, noise_state);
+    }
+
+    #[test]
+    fn personalization_trajectory_adapts_each_support_hand_once() {
+        let data = dataset();
+        let partitions = DatasetPartitions::canonical_for_test(&data);
+        let episode = TrainingEpisodeConfig::new(3, 3).unwrap();
+        let mut trainer = trainer();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let mut provider =
+            |_: u64, hand: &crate::behavioural::HandId, _: u32| -> Result<_, &'static str> {
+                seen.borrow_mut().push(hand.as_str().to_owned());
+                Ok(decision(600).1)
+            };
+        trainer
+            .train_blueprint_epoch(&data, &[42], &partitions, episode, &mut provider)
+            .unwrap();
+        let model_id = trainer.model_id().unwrap();
+        let reference = trainer
+            .evaluate_blueprint(&data, &partitions, &mut provider)
+            .unwrap();
+        seen.borrow_mut().clear();
+        let reports = trainer
+            .evaluate_personalization_trajectory(&data, &partitions, 3, &mut provider)
+            .unwrap();
+        assert_eq!(reports.len(), 4);
+        assert_eq!(reports[0], reference);
+        assert_eq!(
+            seen.borrow().iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["h6", "h3", "h6", "h4", "h6", "h5", "h6"]
+        );
+        assert_eq!(
+            reports[3],
+            trainer
+                .evaluate_personalization(&data, &partitions, 3, &mut provider)
+                .unwrap()
+        );
+        assert!(matches!(
+            trainer.evaluate_personalization_trajectory(&data, &partitions, 7, &mut provider),
+            Err(HierarchicalTrainingError::InsufficientHistory { .. })
+        ));
+        assert_eq!(trainer.model_id().unwrap(), model_id);
+        assert_eq!(trainer.completed_epochs(), (1, 0, 0));
     }
 
     #[test]
