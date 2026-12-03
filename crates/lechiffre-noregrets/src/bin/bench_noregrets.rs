@@ -1,5 +1,3 @@
-//! À placer dans crates/lechiffre-noregrets/src/bin/.
-//! Depuis la racine du dépôt :
 //! cargo run --release --locked --manifest-path crates/lechiffre-noregrets/Cargo.toml --bin bench_noregrets -- --help
 
 use clap::Parser;
