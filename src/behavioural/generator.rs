@@ -4,6 +4,11 @@
 //! bounds. The model never guesses legality or enumerates arbitrary bet sizes.
 //! Trainable reverse-mode gradients and Adam are implemented in Rust directly.
 
+mod campaign;
+pub(crate) use campaign::{
+    JointDistance, JointPrediction, JointProbe, ObjectiveGradient, gradient_components,
+};
+
 use std::f64::consts::PI;
 use std::fmt;
 
@@ -2190,6 +2195,15 @@ impl Adam {
         loss: TrainingLoss,
         gradients: Gradients,
     ) -> Result<TrainingLoss, GeneratorError> {
+        self.apply_gradients(model, &gradients)?;
+        Ok(loss)
+    }
+
+    fn apply_gradients(
+        &mut self,
+        model: &mut NeuralBehaviourGenerator,
+        gradients: &Gradients,
+    ) -> Result<(), GeneratorError> {
         if !self.moments.matches(&model.parameters) {
             return Err(GeneratorError::OptimizerModelMismatch);
         }
@@ -2199,11 +2213,11 @@ impl Adam {
             .ok_or(GeneratorError::OptimizerStepOverflow)?;
         let mut parameters = model.parameters.clone();
         let mut moments = self.moments.clone();
-        moments.update(&mut parameters, &gradients, self.learning_rate, step)?;
+        moments.update(&mut parameters, gradients, self.learning_rate, step)?;
         model.parameters = parameters;
         self.moments = moments;
         self.step = step;
-        Ok(loss)
+        Ok(())
     }
 
     pub fn evaluate(
@@ -2802,7 +2816,7 @@ mod tests {
     use super::*;
     use crate::behavioural::{PlayerState, PlayerStatus, Position, Street};
 
-    fn ctx() -> DecisionContext {
+    pub(super) fn ctx() -> DecisionContext {
         DecisionContext {
             street: Street::Flop,
             actor_position: Position::Button,
@@ -2837,7 +2851,7 @@ mod tests {
             preflop_last_aggressor_position: None,
         }
     }
-    fn legal() -> LegalActionSpace {
+    pub(super) fn legal() -> LegalActionSpace {
         LegalActionSpace {
             fold: false,
             check: true,
@@ -2851,16 +2865,16 @@ mod tests {
             raise: None,
         }
     }
-    fn model() -> NeuralBehaviourGenerator {
+    pub(super) fn model() -> NeuralBehaviourGenerator {
         NeuralBehaviourGenerator::initialize(BehaviourLatentConfig::new(2).unwrap(), 8, 42).unwrap()
     }
-    fn profile() -> BehaviourProfile {
+    pub(super) fn profile() -> BehaviourProfile {
         BehaviourLatentConfig::new(2)
             .unwrap()
             .profile(vec![0.0, 0.0])
             .unwrap()
     }
-    fn observed_bet(amount: f32) -> ObservedAction {
+    pub(super) fn observed_bet(amount: f32) -> ObservedAction {
         ObservedAction::from_exact(
             &ctx(),
             ExactAction {

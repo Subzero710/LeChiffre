@@ -20,6 +20,7 @@ pub use baseline_adaptation::{
     BaselineAdaptationConfig, BaselineAdaptationError, BaselineHandReport,
     BaselineStateStorageError, PlayerBaselineAdapter, PlayerBaselineState,
 };
+pub(crate) use baseline_adaptation::{ScalarStep, l2};
 pub use event::{
     ActionHistory, ActionKind, ActionSizing, BehaviourEvent, BehaviourEventError, DecisionContext,
     ExactAction, HandId, ObservedAction, PlayerState, PlayerStatus, Position, PreviousAggression,
@@ -36,6 +37,9 @@ pub use generator::{
     GENERATOR_SIZING_WIDTH, GENERATOR_TIMING_WIDTH, GeneratorDraws, GeneratorError,
     GeneratorGradientBatch, GeneratorObservation, GeneratorParameters, LegalActionSpace,
     NeuralBehaviourGenerator, ScoringLoss, TimingDistribution, TrainingLoss, WagerBounds,
+};
+pub(crate) use generator::{
+    JointDistance, JointPrediction, JointProbe, ObjectiveGradient, gradient_components,
 };
 pub use history::{BehaviourHistory, SubjectHand};
 pub use profile::{

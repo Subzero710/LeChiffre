@@ -3,6 +3,10 @@
 //! Training is deliberately divided into explicit phases. No profile is used
 //! before its observations exist, and G/A gradients use one fixed model snapshot
 //! per batch. Versioned hierarchical checkpoints reject all obsolete A/G formats.
+mod adaptive;
+use adaptive::AdaptiveCampaign;
+pub use adaptive::{AdaptiveBlueprintConfig, AdaptiveReplayConfig, VerifiedHandChronology};
+
 use crate::behavioural::checkpoint::{dimension, exact_keys, float_array, number, unsigned};
 use crate::behavioural::codebook::action_id;
 
@@ -10,6 +14,8 @@ use crate::behavioural::codebook::action_id;
 /// v3 scoring contract. They never consume the training checkpoint RNG.
 pub const Z2_PRIOR_MARGINAL_SAMPLES: usize = 64;
 const VALIDATION_NOISE_SEED: u64 = 0x8c0a_f13e_61ad_90b7;
+const V13_CHECKPOINT: &str = "lechiffre.hierarchical.checkpoint.v13-cubic-bb-nll";
+const ADAPTIVE_CHECKPOINT: &str = "lechiffre.hierarchical.checkpoint.v14-episodic-joint.v2";
 
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -28,7 +34,7 @@ use crate::behavioural::{
     BaselineAdaptationConfig, BaselineAdaptationError, BehaviourBlueprint, BehaviourLatentModel,
     BehaviourProfileError, GeneratorError, GeneratorGradientBatch, GeneratorObservation,
     LegalActionSpace, NeuralBehaviourAnalyzer, NeuralBehaviourGenerator, NoiseStream,
-    PlayerBaseline, PlayerBaselineAdapter, PlayerBaselineState,
+    PlayerBaseline, PlayerBaselineAdapter, PlayerBaselineState, ScoringLoss,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +146,7 @@ pub struct HierarchicalTrainer {
     legality_fingerprint: Option<String>,
     last_subjects: Vec<u64>,
     dataset_fingerprint: Option<String>,
+    adaptive_campaign: Option<AdaptiveCampaign>,
 }
 
 /// The predictive action Fisher, averaged over pre-action contexts at Z0.
@@ -198,6 +205,64 @@ fn mean_fisher(gram: &mut [Vec<f64>], count: usize) -> Result<(), HierarchicalTr
     Ok(())
 }
 
+#[allow(clippy::needless_range_loop)] // Jacobi rotations update indexed rows and columns.
+fn symmetric_eigensystem(
+    mut a: Vec<Vec<f64>>,
+) -> Result<(Vec<f64>, Vec<Vec<f64>>), HierarchicalTrainingError> {
+    let d = a.len();
+    let mut v = vec![vec![0.0; d]; d];
+    for (i, r) in v.iter_mut().enumerate() {
+        r[i] = 1.0;
+    }
+    let tolerance = 1e-15;
+    let mut converged = false;
+    for _ in 0..100 {
+        let mut off: f64 = 0.0;
+        for p in 0..d {
+            for q in p + 1..d {
+                let apq = a[p][q];
+                off = off.max(apq.abs());
+                if apq.abs() <= tolerance {
+                    continue;
+                }
+                let tau = (a[q][q] - a[p][p]) / (2.0 * apq);
+                let t = (if tau >= 0.0 { 1.0 } else { -1.0 }) / (tau.abs() + tau.hypot(1.0));
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * c;
+                a[p][p] -= t * apq;
+                a[q][q] += t * apq;
+                a[p][q] = 0.0;
+                a[q][p] = 0.0;
+                for k in 0..d {
+                    if k != p && k != q {
+                        let x = a[k][p];
+                        let y = a[k][q];
+                        a[k][p] = c * x - s * y;
+                        a[p][k] = a[k][p];
+                        a[k][q] = s * x + c * y;
+                        a[q][k] = a[k][q];
+                    }
+                    let x = v[k][p];
+                    let y = v[k][q];
+                    v[k][p] = c * x - s * y;
+                    v[k][q] = s * x + c * y;
+                }
+            }
+        }
+        if off <= tolerance {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        return Err(HierarchicalTrainingError::InvalidFisherGeometry(
+            "eigensolver did not converge",
+        ));
+    }
+    let eigen = (0..d).map(|i| a[i][i]).collect();
+    Ok((eigen, v))
+}
+
 impl ActionFisherWhitening {
     #[allow(clippy::needless_range_loop)] // Dense indexed matrix products and Jacobi rotations.
     fn from_fisher(gram: &[Vec<f64>]) -> Result<Self, HierarchicalTrainingError> {
@@ -223,60 +288,11 @@ impl ActionFisherWhitening {
             ));
         }
         // Normalize for the eigensolver; the transform preserves trace(F)/d.
-        let mut a: Vec<Vec<f64>> = gram
+        let a: Vec<Vec<f64>> = gram
             .iter()
             .map(|r| r.iter().map(|x| x / scale2).collect())
             .collect();
-        let mut v = vec![vec![0.0; d]; d];
-        for (i, r) in v.iter_mut().enumerate() {
-            r[i] = 1.0;
-        }
-        let tolerance = 1e-15;
-        let mut converged = false;
-        for _ in 0..100 {
-            let mut off: f64 = 0.0;
-            for p in 0..d {
-                for q in p + 1..d {
-                    let apq = a[p][q];
-                    off = off.max(apq.abs());
-                    if apq.abs() <= tolerance {
-                        continue;
-                    }
-                    let tau = (a[q][q] - a[p][p]) / (2.0 * apq);
-                    let t = (if tau >= 0.0 { 1.0 } else { -1.0 }) / (tau.abs() + tau.hypot(1.0));
-                    let c = 1.0 / (1.0 + t * t).sqrt();
-                    let s = t * c;
-                    a[p][p] -= t * apq;
-                    a[q][q] += t * apq;
-                    a[p][q] = 0.0;
-                    a[q][p] = 0.0;
-                    for k in 0..d {
-                        if k != p && k != q {
-                            let x = a[k][p];
-                            let y = a[k][q];
-                            a[k][p] = c * x - s * y;
-                            a[p][k] = a[k][p];
-                            a[k][q] = s * x + c * y;
-                            a[q][k] = a[k][q];
-                        }
-                        let x = v[k][p];
-                        let y = v[k][q];
-                        v[k][p] = c * x - s * y;
-                        v[k][q] = s * x + c * y;
-                    }
-                }
-            }
-            if off <= tolerance {
-                converged = true;
-                break;
-            }
-        }
-        if !converged {
-            return Err(HierarchicalTrainingError::InvalidFisherGeometry(
-                "eigensolver did not converge",
-            ));
-        }
-        let eigen: Vec<f64> = (0..d).map(|i| a[i][i]).collect();
+        let (eigen, v) = symmetric_eigensystem(a)?;
         // Reject missing or numerically unresolved directions. No ridge,
         // eigenvalue floor, pseudoinverse or identity substitution.
         if eigen.iter().any(|x| !x.is_finite() || *x <= 1e-12) {
@@ -480,6 +496,7 @@ impl HierarchicalTrainer {
             legality_fingerprint: None,
             last_subjects: Vec::new(),
             dataset_fingerprint: None,
+            adaptive_campaign: None,
         })
     }
 
@@ -588,8 +605,13 @@ impl HierarchicalTrainer {
     /// Stable identifier for the exact shared learned model (Z0, A, G and adaptation policy).
     /// FNV-128 detects accidental model mismatches; it is not a cryptographic signature.
     pub fn model_id(&self) -> Result<String, HierarchicalTrainingError> {
+        let version = if self.baseline_config.uses_isotropic_precision() {
+            "v14-episodic-joint"
+        } else {
+            "v13-cubic-bb-nll"
+        };
         let data = serde_json::to_vec(&json!({
-            "format":"lechiffre.hierarchical.model.v13-cubic-bb-nll",
+            "format":format!("lechiffre.hierarchical.model.{version}"),
             "z0":self.blueprint.centre().as_slice(),
             "prior_std":self.blueprint.prior_std(),
             "generator":self.generator.checkpoint_value(),
@@ -602,7 +624,7 @@ impl HierarchicalTrainer {
         for byte in data {
             hash = (hash ^ u128::from(byte)).wrapping_mul(PRIME);
         }
-        Ok(format!("hierarchical-v13-cubic-bb-nll-{hash:032x}"))
+        Ok(format!("hierarchical-{version}-{hash:032x}"))
     }
 
     /// Hierarchical-only checkpoint. Exact model, optimizer, RNG, phase, and dataset provenance.
@@ -610,8 +632,8 @@ impl HierarchicalTrainer {
         if self.blueprint_epochs == 0 {
             return Err(HierarchicalTrainingError::NotTrained);
         }
-        let value = json!({
-            "format":"lechiffre.hierarchical.checkpoint.v13-cubic-bb-nll",
+        let mut value = json!({
+            "format":V13_CHECKPOINT,
             "model_id":self.model_id()?,
             "blueprint":{"centre":self.blueprint.centre().as_slice(),
                          "prior_std":self.blueprint.prior_std()},
@@ -633,6 +655,10 @@ impl HierarchicalTrainer {
             "subjects":self.last_subjects,
             "dataset_fingerprint":self.dataset_fingerprint.as_ref().ok_or(HierarchicalTrainingError::NotTrained)?,
         });
+        if let Some(campaign) = &self.adaptive_campaign {
+            value["format"] = json!(ADAPTIVE_CHECKPOINT);
+            value["adaptive_campaign"] = campaign.value();
+        }
         let destination = path.as_ref();
         if destination.exists() {
             return Err(HierarchicalTrainingError::CheckpointAlreadyExists(
@@ -642,55 +668,60 @@ impl HierarchicalTrainer {
         let mut temporary = destination.as_os_str().to_os_string();
         temporary.push(".inprogress");
         let temporary = PathBuf::from(temporary);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
         let result = (|| -> Result<(), HierarchicalTrainingError> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)?;
             serde_json::to_writer_pretty(&mut file, &value)?;
             file.write_all(b"\n")?;
             file.sync_all()?;
             fs::hard_link(&temporary, destination)?;
-            fs::remove_file(&temporary)?;
             Ok(())
         })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result
+        drop(file);
+        let removed = fs::remove_file(&temporary);
+        result?;
+        removed?;
+        Ok(())
     }
 
     pub fn load_checkpoint(path: impl AsRef<Path>) -> Result<Self, HierarchicalTrainingError> {
         let value: Value = serde_json::from_reader(File::open(path)?)?;
         let bad = HierarchicalTrainingError::InvalidCheckpoint;
-        exact_keys(
-            &value,
-            &[
-                "format",
-                "model_id",
-                "blueprint",
-                "generator",
-                "analyzer",
-                "generator_adam",
-                "analyzer_adam",
-                "baseline_config",
-                "blueprint_learning_rate",
-                "beta_kl",
-                "optimization",
-                "rng_state",
-                "epochs",
-                "training_episode",
-                "manifest_fingerprint",
-                "legality_fingerprint",
-                "subjects",
-                "dataset_fingerprint",
-            ],
-        )
-        .map_err(bad)?;
-        let expected_format = "lechiffre.hierarchical.checkpoint.v13-cubic-bb-nll";
-        if value["format"].as_str() != Some(expected_format) {
-            return Err(bad(format!("expected {expected_format}")));
+        let adaptive = match value["format"].as_str() {
+            Some(V13_CHECKPOINT) => false,
+            Some(ADAPTIVE_CHECKPOINT) => true,
+            _ => {
+                return Err(bad(format!(
+                    "expected {V13_CHECKPOINT} or {ADAPTIVE_CHECKPOINT}"
+                )));
+            }
+        };
+        let mut keys = vec![
+            "format",
+            "model_id",
+            "blueprint",
+            "generator",
+            "analyzer",
+            "generator_adam",
+            "analyzer_adam",
+            "baseline_config",
+            "blueprint_learning_rate",
+            "beta_kl",
+            "optimization",
+            "rng_state",
+            "epochs",
+            "training_episode",
+            "manifest_fingerprint",
+            "legality_fingerprint",
+            "subjects",
+            "dataset_fingerprint",
+        ];
+        if adaptive {
+            keys.push("adaptive_campaign");
         }
+        exact_keys(&value, &keys).map_err(bad)?;
         exact_keys(&value["blueprint"], &["centre", "prior_std"]).map_err(bad)?;
         exact_keys(
             &value["baseline_config"],
@@ -727,10 +758,14 @@ impl HierarchicalTrainer {
         let gopt = Adam::from_checkpoint(&value["generator_adam"], &generator).map_err(bad)?;
         let aopt =
             AnalyzerAdam::from_checkpoint(&value["analyzer_adam"], &analyzer).map_err(bad)?;
-        let baseline_config = BaselineAdaptationConfig::new(
-            number(&value["baseline_config"]["learning_rate"]).map_err(bad)?,
-            number(&value["baseline_config"]["max_step_prior_std"]).map_err(bad)?,
-        )?;
+        let baseline_lr = number(&value["baseline_config"]["learning_rate"]).map_err(bad)?;
+        let baseline_limit =
+            number(&value["baseline_config"]["max_step_prior_std"]).map_err(bad)?;
+        let baseline_config = if adaptive {
+            BaselineAdaptationConfig::isotropic(baseline_lr, baseline_limit)?
+        } else {
+            BaselineAdaptationConfig::new(baseline_lr, baseline_limit)?
+        };
         let optimization =
             HierarchicalOptimizationConfig::from_checkpoint(&value["optimization"]).map_err(bad)?;
         let mut trainer = Self::new(
@@ -778,8 +813,21 @@ impl HierarchicalTrainer {
                 .ok_or_else(|| bad("invalid dataset fingerprint".into()))?
                 .to_owned(),
         );
+        if adaptive {
+            let campaign = AdaptiveCampaign::from_value(&value["adaptive_campaign"])?;
+            if !campaign.matches_epochs(trainer.completed_epochs())
+                || trainer.generator_adam.steps() == 0
+                || !campaign.matches_optimizer_steps(
+                    trainer.generator_adam.steps(),
+                    trainer.analyzer_adam.steps(),
+                )
+            {
+                return Err(bad("inconsistent sealed campaign progress".into()));
+            }
+            trainer.adaptive_campaign = Some(campaign);
+        }
         if trainer.blueprint_epochs == 0
-            || (trainer.momentary_epochs > 0 && trainer.personalization_epochs == 0)
+            || (!adaptive && trainer.momentary_epochs > 0 && trainer.personalization_epochs == 0)
             || trainer.last_subjects.is_empty()
             || trainer
                 .last_subjects
@@ -808,6 +856,9 @@ impl HierarchicalTrainer {
         episode: TrainingEpisodeConfig,
         provider: &mut P,
     ) -> Result<HierarchicalEpochReport, HierarchicalTrainingError> {
+        if self.baseline_config.uses_isotropic_precision() {
+            return Err(HierarchicalTrainingError::TrainingPhaseCompleted);
+        }
         if self.personalization_epochs > 0 || self.momentary_epochs > 0 {
             return Err(HierarchicalTrainingError::TrainingPhaseCompleted);
         }
@@ -925,6 +976,9 @@ impl HierarchicalTrainer {
         episode: TrainingEpisodeConfig,
         provider: &mut P,
     ) -> Result<HierarchicalEpochReport, HierarchicalTrainingError> {
+        if self.baseline_config.uses_isotropic_precision() {
+            return Err(HierarchicalTrainingError::TrainingPhaseCompleted);
+        }
         if self.blueprint_epochs == 0 || self.momentary_epochs > 0 {
             return Err(HierarchicalTrainingError::InvalidPhaseOrHistory);
         }
@@ -1057,6 +1111,9 @@ impl HierarchicalTrainer {
         history_hands: usize,
         provider: &mut P,
     ) -> Result<HierarchicalEpochReport, HierarchicalTrainingError> {
+        if self.baseline_config.uses_isotropic_precision() {
+            return Err(HierarchicalTrainingError::TrainingPhaseCompleted);
+        }
         if self.blueprint_epochs == 0
             || self.personalization_epochs == 0
             || history_hands > episode.support_hands
@@ -2614,6 +2671,50 @@ impl HierarchicalTrainer {
         )
     }
 
+    fn score_momentary_decision(
+        &self,
+        baseline: &PlayerBaseline,
+        observation: &GeneratorObservation,
+        legal: &LegalActionSpace,
+        noise: &mut NoiseStream,
+    ) -> Result<MomentaryScore, HierarchicalTrainingError> {
+        let z2 = self.analyzer.infer_encoded(observation, baseline)?;
+        let posterior = self.generator.score_observation_encoded(
+            &z2.posterior().mean_profile()?,
+            observation,
+            legal,
+        )?;
+        let mut draws = Vec::with_capacity(Z2_PRIOR_MARGINAL_SAMPLES);
+        let mut marginal_probabilities = [0.0; ACTION_COUNT];
+        for _ in 0..Z2_PRIOR_MARGINAL_SAMPLES {
+            let profile = z2
+                .prior()
+                .sample(&noise.sample(self.generator.latent_config().dimension()))?;
+            let (loss, probabilities) = self
+                .generator
+                .score_observation_with_probabilities_encoded(&profile, observation, legal)?;
+            for (sum, probability) in marginal_probabilities.iter_mut().zip(probabilities) {
+                *sum += probability / Z2_PRIOR_MARGINAL_SAMPLES as f64;
+            }
+            draws.push(loss);
+        }
+        // Marginalize each joint prefix before taking the chain-rule differences.
+        let joint = marginal_nll(draws.iter().map(|x| x.total))?;
+        let action = marginal_nll(draws.iter().map(|x| x.action))?;
+        let action_and_sizing = marginal_nll(draws.iter().map(|x| x.action + x.sizing))?;
+        Ok(MomentaryScore {
+            prior: ScoringLoss {
+                total: joint,
+                action,
+                sizing: action_and_sizing - action,
+                timing: joint - action_and_sizing,
+            },
+            probabilities: marginal_probabilities,
+            posterior_nll: posterior.total,
+            kl: z2.kl_to_prior()?,
+        })
+    }
+
     /// Compare explicit evidence budgets on the same held-out decisions. All
     /// shared parameters and per-subject evaluation baselines remain fixed.
     pub fn evaluate_with_history<P: ExactLegalityProvider>(
@@ -2656,7 +2757,6 @@ impl HierarchicalTrainer {
                 for row in subject_decisions(&observed) {
                     let observation = decode_decision(&observed, row)?;
                     let legal = lookup(provider, id, &observed, row)?;
-                    let z2 = self.analyzer.infer_encoded(&observation, &baseline)?;
                     let (z0, z0_probs) = self
                         .generator
                         .score_observation_with_probabilities_encoded(
@@ -2677,53 +2777,23 @@ impl HierarchicalTrainer {
                             correct[slot] += 1;
                         }
                     }
-                    let reconstruction_profile = z2.posterior().mean_profile()?;
-                    let posterior = self.generator.score_observation_encoded(
-                        &reconstruction_profile,
+                    let momentary = self.score_momentary_decision(
+                        &baseline,
                         &observation,
                         &legal,
+                        &mut eval_noise,
                     )?;
-                    // Marginalize the joint likelihood before applying -log.
-                    // Conditional components use the exact chain rule:
-                    // NLL(action, sizing, timing) = NLL(action)
-                    // + NLL(sizing | action) + NLL(timing | action, sizing).
-                    // Marginalizing each head independently would be incorrect.
-                    let mut draws = Vec::with_capacity(Z2_PRIOR_MARGINAL_SAMPLES);
-                    let mut marginal_probabilities = [0.0; ACTION_COUNT];
-                    for _ in 0..Z2_PRIOR_MARGINAL_SAMPLES {
-                        let noise = eval_noise.sample(self.generator.latent_config().dimension());
-                        let profile = z2.prior().sample(&noise)?;
-                        let (loss, probabilities) = self
-                            .generator
-                            .score_observation_with_probabilities_encoded(
-                                &profile,
-                                &observation,
-                                &legal,
-                            )?;
-                        for (sum, probability) in
-                            marginal_probabilities.iter_mut().zip(probabilities)
-                        {
-                            *sum += probability / Z2_PRIOR_MARGINAL_SAMPLES as f64;
-                        }
-                        draws.push(loss);
-                    }
-                    if predicted_action(&marginal_probabilities) == target {
+                    if predicted_action(&momentary.probabilities) == target {
                         correct[2] += 1;
                     }
-                    let marginal = marginal_nll(draws.iter().map(|x| x.total))?;
-                    let marginal_action = marginal_nll(draws.iter().map(|x| x.action))?;
-                    let marginal_action_sizing =
-                        marginal_nll(draws.iter().map(|x| x.action + x.sizing))?;
-                    let conditional_sizing = marginal_action_sizing - marginal_action;
-                    let conditional_timing = marginal - marginal_action_sizing;
                     let is_wager = matches!(
                         observation.observed.kind,
                         crate::behavioural::ActionKind::Bet | crate::behavioural::ActionKind::Raise
                     );
                     sum[0] += z0.total;
                     sum[1] += z1.total;
-                    sum[2] += marginal;
-                    sum[3] += posterior.total;
+                    sum[2] += momentary.prior.total;
+                    sum[3] += momentary.posterior_nll;
                     for (slot, loss) in [(0, &z0), (1, &z1)] {
                         component_sums[slot][0] += loss.action;
                         if is_wager {
@@ -2731,17 +2801,17 @@ impl HierarchicalTrainer {
                         }
                         component_sums[slot][2] += loss.timing;
                     }
-                    component_sums[2][0] += marginal_action;
+                    component_sums[2][0] += momentary.prior.action;
                     if is_wager {
-                        component_sums[2][1] += conditional_sizing;
+                        component_sums[2][1] += momentary.prior.sizing;
                     }
-                    component_sums[2][2] += conditional_timing;
+                    component_sums[2][2] += momentary.prior.timing;
                     if is_wager {
                         wager_count = wager_count
                             .checked_add(1)
                             .ok_or(HierarchicalTrainingError::CountOverflow)?;
                     }
-                    kl += z2.kl_to_prior()?;
+                    kl += momentary.kl;
                     count = count
                         .checked_add(1)
                         .ok_or(HierarchicalTrainingError::CountOverflow)?;
@@ -2788,7 +2858,13 @@ impl HierarchicalTrainer {
     }
 }
 
-/// Deterministic argmax; ties retain the lowest action code.
+struct MomentaryScore {
+    prior: ScoringLoss,
+    probabilities: [f64; ACTION_COUNT],
+    posterior_nll: f64,
+    kl: f64,
+}
+
 fn canonical_isotropic_delta(
     gradient: &[f64],
     precision: f64,
@@ -2824,6 +2900,7 @@ fn canonical_action_distance_squared(a: &[f64; ACTION_COUNT], b: &[f64; ACTION_C
         .sum::<f64>()
 }
 
+/// Deterministic argmax; ties retain the lowest action code.
 fn predicted_action(probabilities: &[f64; ACTION_COUNT]) -> usize {
     let mut best = 0;
     for i in 1..ACTION_COUNT {
@@ -2900,6 +2977,7 @@ enum SizingExportPartition {
 
 #[derive(Debug)]
 pub enum HierarchicalTrainingError {
+    InvalidAdaptiveCampaign(String),
     InvalidFisherGeometry(&'static str),
     InvalidConfiguration,
     InvalidSizingExport(String),
@@ -2948,6 +3026,7 @@ pub enum HierarchicalTrainingError {
 impl fmt::Display for HierarchicalTrainingError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidAdaptiveCampaign(message) => write!(f, "adaptive campaign: {message}"),
             Self::InvalidSizingExport(message) => write!(f, "invalid sizing export: {message}"),
             Self::InvalidCheckpoint(message) => write!(f, "checkpoint rejected: {message}"),
             Self::CheckpointAlreadyExists(path) => {
@@ -3011,7 +3090,7 @@ mod tests {
         Position, Street, WagerBounds,
     };
 
-    fn trainer() -> HierarchicalTrainer {
+    pub(super) fn trainer() -> HierarchicalTrainer {
         let latent = BehaviourLatentConfig::new(4).unwrap();
         let blueprint =
             BehaviourBlueprint::new(latent.profile(vec![0.0; 4]).unwrap(), vec![1.0; 4]).unwrap();
@@ -3051,7 +3130,7 @@ mod tests {
         }
     }
 
-    fn decision(ms: u32) -> (GeneratorObservation, LegalActionSpace) {
+    pub(super) fn decision(ms: u32) -> (GeneratorObservation, LegalActionSpace) {
         let mut context = [0.0_f32; PRE_ACTION_CONTEXT_WIDTH];
         context[0] = 10.0;
         context[1] = 80.0;
@@ -3157,6 +3236,463 @@ mod tests {
                 fingerprint: "00000000000000000000000000000001".to_owned(),
             }),
         }
+    }
+
+    #[test]
+    fn adaptive_campaign_pairs_players_and_aligns_b100_on_the_same_replay() {
+        use super::super::SubjectMembership;
+        use crate::behavioural::ContinuousFeature;
+
+        let mut dataset = dataset();
+        let held_out_slots = [1, 3, 5, 6, 7];
+        let mut held_out_memberships = Vec::new();
+        let mut partner_memberships = Vec::new();
+        for (hand_slot, hand) in dataset.hands.iter_mut().enumerate() {
+            let reserved = held_out_slots.contains(&hand_slot);
+            let mut other = hand.categorical_without_subject[0];
+            other[1] = i64::from(crate::behavioural::codebook::position_id(
+                Position::BigBlind,
+            ));
+            hand.categorical_without_subject.push(other);
+            hand.sequence_indexes.push(1);
+            let mut continuous = hand.continuous[0];
+            continuous[ContinuousFeature::DecisionTimeMs as usize] = 430.0;
+            let present = hand.continuous_present[0];
+            hand.continuous.push(continuous);
+            hand.continuous_present.push(present);
+            hand.decision_time_ms.push(430);
+            if reserved {
+                dataset.subjects.get_mut(&42).unwrap()[hand_slot].subject_position =
+                    Position::BigBlind;
+                held_out_memberships.push(SubjectMembership {
+                    hand_slot,
+                    subject_position: Position::Button,
+                });
+            } else {
+                partner_memberships.push(SubjectMembership {
+                    hand_slot,
+                    subject_position: Position::BigBlind,
+                });
+            }
+        }
+        dataset.subjects.insert(43, held_out_memberships);
+        dataset.subjects.insert(44, partner_memberships);
+        dataset.event_count += 9;
+        dataset.summary.events_written += 9;
+        dataset.summary.subject_hand_rows_written += 9;
+        let partitions = DatasetPartitions::canonical_for_test(&dataset);
+        let mut sources = json!({
+            "format": "lechiffre.hand-chronology.v2",
+            "sources": [{
+                "format": "pokernow-csv", "session_id": "fixture",
+                "source_fingerprint": "00000000000000000000000000000000", "retained_hands": 9,
+            }],
+            "dataset_fingerprint": dataset.dataset_fingerprint(),
+            "manifest_fingerprint": partitions.manifest_fingerprint(),
+            "hands": (0..9).map(|i| json!({
+                "hand_id": format!("h{i}"), "hand_index": i,
+                "start_unix_ms": i * 100, "end_unix_ms": i * 100 + 10,
+            })).collect::<Vec<_>>(),
+        });
+        // Deliberately invert two retained Train hands in source time.
+        sources["hands"][2]["start_unix_ms"] = json!(400);
+        sources["hands"][2]["end_unix_ms"] = json!(410);
+        sources["hands"][4]["start_unix_ms"] = json!(200);
+        sources["hands"][4]["end_unix_ms"] = json!(210);
+        let chronology = VerifiedHandChronology::verify(&sources, &dataset, &partitions).unwrap();
+        let mut overlap = sources.clone();
+        overlap["hands"][1]["start_unix_ms"] = json!(205);
+        overlap["hands"][1]["end_unix_ms"] = json!(215);
+        assert!(VerifiedHandChronology::verify(&overlap, &dataset, &partitions).is_err());
+        let mut cross_partition = sources.clone();
+        cross_partition["hands"][5]["end_unix_ms"] = json!(605);
+        assert!(VerifiedHandChronology::verify(&cross_partition, &dataset, &partitions).is_err());
+        sources["hands"][1]["start_unix_ms"] = json!(201);
+        assert!(VerifiedHandChronology::verify(&sources, &dataset, &partitions).is_err());
+
+        let episode = TrainingEpisodeConfig::new(2, 1).unwrap();
+        let mut b100 = trainer();
+        let mut legal =
+            |_: u64, _: &crate::behavioural::HandId, _: u32| Ok::<_, &'static str>(decision(600).1);
+        b100.train_blueprint_epoch(&dataset, &[42, 43], &partitions, episode, &mut legal)
+            .unwrap();
+        // A one-epoch fixture exercises the B100 format/selection path without
+        // executing 100 epochs in a test.
+        b100.blueprint_epochs = 100;
+        let b100_id = b100.model_id().unwrap();
+        let mut initial = trainer();
+        initial.baseline_config = BaselineAdaptationConfig::isotropic(0.2, 0.12).unwrap();
+        let mut initial_update_count = None;
+        let records = |report: &[u8]| {
+            std::str::from_utf8(report)
+                .unwrap()
+                .lines()
+                .map(|row| serde_json::from_str::<Value>(row).unwrap())
+                .collect::<Vec<_>>()
+        };
+        for (p, g) in [(0.0, 0.0), (0.2, 0.0), (0.0, 0.02), (0.2, 0.02)] {
+            let mut candidate = initial.clone();
+            let config = AdaptiveBlueprintConfig::from_value(&json!({
+                "epochs": 1, "held_out_subject_ids": [43], "personalization_weight": p,
+                "geometry_weight": g, "momentary_weight": 0.2, "fisher_target": 0.05,
+                "distortion_weight": 1.0, "inter_player_weight": 1.0,
+                "geometry_epsilon": 0.05, "meta_epsilon": 0.002,
+                "geometry_directions": 1, "probe_contexts": 2, "query_depths": [1, 2],
+                "geometry_seed": 41,
+            }))
+            .unwrap();
+            let mut training_legal = |id, hand: &crate::behavioural::HandId, _| {
+                assert!(matches!(id, 42 | 44));
+                assert!(matches!(hand.as_str(), "h0" | "h2" | "h4"), "{hand}");
+                Ok::<_, &'static str>(decision(600).1)
+            };
+            let mut report = Vec::new();
+            candidate
+                .train_adaptive_blueprint(
+                    &dataset,
+                    &partitions,
+                    &chronology,
+                    &[42, 44],
+                    episode,
+                    &config,
+                    &mut training_legal,
+                    &mut report,
+                )
+                .unwrap();
+            let training = records(&report);
+            assert_eq!(training[0]["training_decisions_per_epoch"], json!(6));
+            assert_eq!(training[0]["excluded_train_hands"], json!(3));
+            for step in training.iter().filter(|row| row["record"] == "step") {
+                let pair = &step["inter_player_geometry"];
+                if g > 0.0 {
+                    assert_ne!(pair["partner_subject_id"], step["subject_id"]);
+                    assert!(pair["latent_distance_prior_units"].as_f64().unwrap() > 0.0);
+                    assert!(pair["behavioral_distance"]["joint"].as_f64().unwrap() > 0.0);
+                } else {
+                    assert!(pair.is_null());
+                }
+            }
+            assert!(candidate.is_adaptive_blueprint());
+            assert_eq!(
+                candidate.generator_adam.steps(),
+                *initial_update_count.get_or_insert(candidate.generator_adam.steps())
+            );
+            assert!(
+                candidate
+                    .train_blueprint_epoch(
+                        &dataset,
+                        &[42, 44],
+                        &partitions,
+                        episode,
+                        &mut training_legal,
+                    )
+                    .is_err()
+            );
+            if p == 0.0 || g == 0.0 {
+                continue;
+            }
+            let id = candidate.model_id().unwrap();
+            let path = std::env::temp_dir().join(format!(
+                "lechiffre-adaptive-sealed-v2-{}.json",
+                std::process::id()
+            ));
+            candidate.save_checkpoint(&path).unwrap();
+            let candidate = HierarchicalTrainer::load_checkpoint(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            assert_eq!(candidate.model_id().unwrap(), id);
+            assert!(candidate.baseline_config().uses_isotropic_precision());
+            let options = |partition, cohort, subject| {
+                AdaptiveReplayConfig::from_value(&json!({
+                    "partition": partition, "cohort": cohort, "subject_ids": [subject],
+                    "history_window": 2, "max_prefix": 2, "heldout_probe_contexts": 1,
+                }))
+                .unwrap()
+            };
+            for (cohort, subject) in [("known", 42), ("unseen", 43)] {
+                let replay = options("test", cohort, subject);
+                let run = |model: &HierarchicalTrainer| {
+                    let mut replay_legal = |_, hand: &crate::behavioural::HandId, _| {
+                        assert_ne!(hand.as_str(), "h6");
+                        Ok::<_, &'static str>(decision(600).1)
+                    };
+                    let mut output = Vec::new();
+                    model
+                        .write_adaptive_replay(
+                            &dataset,
+                            &partitions,
+                            &chronology,
+                            &config,
+                            &replay,
+                            &mut replay_legal,
+                            &mut output,
+                        )
+                        .unwrap();
+                    records(&output)
+                };
+                let rows = run(&candidate);
+                let historical = run(&b100);
+                assert_eq!(rows[0]["selection"], historical[0]["selection"]);
+                assert_eq!(
+                    rows[0]["selection_fingerprint"],
+                    historical[0]["selection_fingerprint"]
+                );
+                assert_eq!(
+                    historical[0]["declared_training_subject_ids"],
+                    json!([42, 43])
+                );
+                if cohort == "unseen" {
+                    assert_eq!(
+                        rows[0]["cohort_training_exposure"],
+                        "excluded_from_v14_training"
+                    );
+                    assert_eq!(
+                        historical[0]["cohort_training_exposure"],
+                        "included_in_v13_population_train"
+                    );
+                }
+                let heldout = &rows[0]["selection"]["panels"]["heldout"][0];
+                assert!(matches!(heldout["hand_index"].as_u64(), Some(7 | 8)));
+                let train_probes = rows[0]["selection"]["panels"]["train_reference"]
+                    .as_array()
+                    .unwrap();
+                for probe in train_probes {
+                    assert!(matches!(probe["hand_index"].as_u64(), Some(0 | 2 | 4)));
+                }
+                let replay_contexts = train_probes
+                    .iter()
+                    .map(|probe| &probe["encoded_context"])
+                    .collect::<Vec<_>>();
+                assert_eq!(json!(replay_contexts), training[0]["probe_contexts"]);
+                let prefix = rows
+                    .iter()
+                    .filter(|r| r["record"] == "subject_prefix")
+                    .collect::<Vec<_>>();
+                assert_eq!(prefix.len(), 3);
+                assert_eq!(prefix[0]["subject_id"], json!(subject));
+                assert!(prefix[0]["last_support_hand_index"].is_null());
+                assert_eq!(
+                    prefix[0]["z1"],
+                    json!(candidate.blueprint.centre().as_slice())
+                );
+                for panel in ["train_reference", "heldout"] {
+                    assert_eq!(
+                        prefix[0]["geometry"][panel]["behavior_net"]["joint_squared"],
+                        json!(0.0)
+                    );
+                    assert!(prefix[2]["geometry"][panel]["predictive_fisher"]["joint"]["eigenvalues_ascending"].is_array());
+                }
+                let indexes = if subject == 42 { [4, 2] } else { [3, 5] };
+                assert_eq!(prefix[1]["last_support_hand_index"], json!(indexes[0]));
+                assert_eq!(prefix[2]["last_support_hand_index"], json!(indexes[1]));
+            }
+
+            let historical = options("reserved_history", "unseen", 43);
+            let mut historical_legal = |_, hand: &crate::behavioural::HandId, _| {
+                assert!(!matches!(hand.as_str(), "h6" | "h7" | "h8"));
+                Ok::<_, &'static str>(decision(600).1)
+            };
+            let mut historical_output = Vec::new();
+            candidate
+                .write_adaptive_replay(
+                    &dataset,
+                    &partitions,
+                    &chronology,
+                    &config,
+                    &historical,
+                    &mut historical_legal,
+                    &mut historical_output,
+                )
+                .unwrap();
+            let historical_rows = records(&historical_output);
+            let selection = &historical_rows[0]["selection"];
+            assert_eq!(
+                selection["temporal_protocol"],
+                "retrospective_identity_holdout"
+            );
+            assert_eq!(
+                selection["subjects"][0]["support"][0]["hand_index"],
+                json!(1)
+            );
+            assert_eq!(
+                selection["subjects"][0]["support"][1]["hand_index"],
+                json!(3)
+            );
+            assert_eq!(selection["subjects"][0]["query"][0]["hand_index"], json!(5));
+            assert_eq!(selection["panels"]["heldout"][0]["hand_index"], json!(5));
+            assert!(
+                b100.write_adaptive_replay(
+                    &dataset,
+                    &partitions,
+                    &chronology,
+                    &config,
+                    &historical,
+                    &mut historical_legal,
+                    &mut Vec::new()
+                )
+                .is_err()
+            );
+
+            let causal_config = AdaptiveBlueprintConfig::from_value(&json!({
+                "epochs": 1, "held_out_subject_ids": [43], "personalization_weight": 0.0,
+                "geometry_weight": 0.0, "momentary_weight": 0.2, "fisher_target": 0.05,
+                "distortion_weight": 1.0, "inter_player_weight": 1.0,
+                "geometry_epsilon": 0.05, "meta_epsilon": 0.002,
+                "geometry_directions": 1, "probe_contexts": 2, "query_depths": [1],
+                "geometry_seed": 41, "training_end_unix_ms": 350,
+            }))
+            .unwrap();
+            let mut causal = initial.clone();
+            let mut causal_training = Vec::new();
+            let mut causal_legal = |subject, hand: &crate::behavioural::HandId, _| {
+                assert!(matches!(subject, 42 | 44));
+                assert!(matches!(hand.as_str(), "h0" | "h4"));
+                Ok::<_, &'static str>(decision(600).1)
+            };
+            causal
+                .train_adaptive_blueprint(
+                    &dataset,
+                    &partitions,
+                    &chronology,
+                    &[42, 44],
+                    TrainingEpisodeConfig::new(1, 1).unwrap(),
+                    &causal_config,
+                    &mut causal_legal,
+                    &mut causal_training,
+                )
+                .unwrap();
+            assert_eq!(
+                records(&causal_training)[0]["training_decisions_per_epoch"],
+                json!(4)
+            );
+            let mut causal_output = Vec::new();
+            causal
+                .write_adaptive_replay(
+                    &dataset,
+                    &partitions,
+                    &chronology,
+                    &causal_config,
+                    &historical,
+                    &mut historical_legal,
+                    &mut causal_output,
+                )
+                .unwrap();
+            let causal_rows = records(&causal_output);
+            let causal_selection = &causal_rows[0]["selection"];
+            assert_eq!(
+                causal_selection["temporal_protocol"],
+                "prospective_at_query_start"
+            );
+            assert_eq!(causal_selection["subjects"], selection["subjects"]);
+            for probe in causal_selection["panels"]["train_reference"]
+                .as_array()
+                .unwrap()
+            {
+                assert!(matches!(probe["hand_index"].as_u64(), Some(0 | 4)));
+            }
+
+            let mut output = Vec::new();
+            let mut validation_legal = |_, hand: &crate::behavioural::HandId, _| {
+                assert!(!matches!(hand.as_str(), "h7" | "h8"));
+                Ok::<_, &'static str>(decision(600).1)
+            };
+            let validation = options("validation", "unseen", 43);
+            candidate
+                .write_adaptive_radius_calibration(
+                    &b100,
+                    &dataset,
+                    &partitions,
+                    &chronology,
+                    &config,
+                    &validation,
+                    &[0.25, 1.0],
+                    &mut validation_legal,
+                    &mut output,
+                )
+                .unwrap();
+            let calibration = records(&output);
+            assert_eq!(
+                calibration[0]["selection"]["panels"]["heldout"][0]["hand_index"],
+                json!(6)
+            );
+            let global = calibration
+                .iter()
+                .filter(|r| r["record"] == "global_speed_curve")
+                .collect::<Vec<_>>();
+            assert_eq!(global.len(), 4);
+            assert_eq!(global[0]["role"], "v13_b100");
+            assert_eq!(global[3]["radius_multiplier_of_b100_bound"], json!(1.0));
+            assert_eq!(
+                global[3]["adaptation"]["theoretical_l2_step_supremum_prior_units"],
+                global[0]["adaptation"]["theoretical_l2_step_supremum_prior_units"],
+            );
+            assert_eq!(global[3]["points"].as_array().unwrap().len(), 3);
+            assert!(
+                candidate
+                    .write_adaptive_radius_calibration(
+                        &b100,
+                        &dataset,
+                        &partitions,
+                        &chronology,
+                        &config,
+                        &options("test", "known", 42),
+                        &[1.0],
+                        &mut validation_legal,
+                        &mut output,
+                    )
+                    .is_err()
+            );
+            assert_eq!(candidate.model_id().unwrap(), id);
+            assert_eq!(b100.model_id().unwrap(), b100_id);
+        }
+    }
+
+    #[test]
+    fn chronology_joins_original_source_markers_and_checks_full_dataset_coverage() {
+        let mut dataset = dataset();
+        let root =
+            std::env::temp_dir().join(format!("lechiffre-chronology-v2-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let origin = 1_767_225_600_000_u64;
+        let mut csv = String::from("entry,at,order\n");
+        let mut json_hands = Vec::new();
+        for (i, hand) in dataset.hands.iter_mut().enumerate() {
+            let t = (i as u64) * 2;
+            if i.is_multiple_of(2) {
+                hand.hand_id = format!("PokerNow:csv:h{i}").into();
+                csv.push_str(&format!(
+                    "\"-- starting hand #{i} (id: h{i}) (dealer: \"\"Alice\"\") --\",2026-01-01T00:00:{t:02}Z,{}\n-- ending hand #{i} --,2026-01-01T00:00:{:02}Z,{}\n",
+                    10 * i, t + 1, 10 * i + 1,
+                ));
+            } else {
+                hand.hand_id = format!("PokerLater:json:h{i}").into();
+                json_hands.push(json!({
+                    "handId": format!("h{i}"), "startedAt": origin + 1000 * t,
+                    "final": {"phase": "complete", "entries": [
+                        {"kind": "handComplete", "at": origin + 1000 * (t + 1)},
+                    ]},
+                }));
+            }
+        }
+        let csv_path = root.join("source.csv");
+        let json_path = root.join("source.json");
+        fs::write(&csv_path, csv).unwrap();
+        fs::write(
+            &json_path,
+            json!({
+                "format": "pokerlater-session-log", "version": 1, "hands": json_hands,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let partitions = DatasetPartitions::canonical_for_test(&dataset);
+        let sources = [(csv_path, "csv".into()), (json_path, "json".into())];
+        let result = VerifiedHandChronology::generate(&dataset, &partitions, &sources).unwrap();
+        assert_eq!(result["hands"][0]["start_unix_ms"], json!(origin));
+        assert_eq!(result["hands"][1]["end_unix_ms"], json!(origin + 3000));
+        assert_eq!(result["hands"][8]["end_unix_ms"], json!(origin + 17_000));
+        assert!(VerifiedHandChronology::generate(&dataset, &partitions, &sources[..1]).is_err());
+        assert!(VerifiedHandChronology::verify(&result, &dataset, &partitions).is_ok());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

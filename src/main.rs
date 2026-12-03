@@ -252,8 +252,8 @@ fn split_behaviour_dataset_hands(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Strict hierarchical run specification. No compatibility with the old A/G config.
-struct BehaviourRunConfig {
+/// Initialization and Train episodes shared by the historical and adaptive campaigns.
+struct BehaviourInitialization {
     episode: lechiffre::datasets::behaviour_parquet_loader::TrainingEpisodeConfig,
     optimization: lechiffre::datasets::behaviour_parquet_loader::HierarchicalOptimizationConfig,
     latent_dimension: usize,
@@ -268,11 +268,15 @@ struct BehaviourRunConfig {
     seed: u64,
     z0_initial: Vec<f32>,
     z0_prior_std: Vec<f32>,
+    subjects: Vec<u64>,
+}
+
+struct BehaviourRunConfig {
+    initial: BehaviourInitialization,
     blueprint_epochs: usize,
     personalization_epochs: usize,
     momentary_history_hands: usize,
     momentary_epochs: usize,
-    subjects: Vec<u64>,
 }
 
 fn configuration_object(path: &str) -> Result<serde_json::Value, String> {
@@ -333,12 +337,14 @@ fn config_f32_vec(v: &serde_json::Value, key: &str) -> Result<Vec<f32>, String> 
         })
         .collect()
 }
-fn run_configuration(path: &str) -> Result<BehaviourRunConfig, String> {
+fn behaviour_initialization(
+    v: &serde_json::Value,
+    phase_keys: &[&str],
+) -> Result<BehaviourInitialization, String> {
     use lechiffre::datasets::behaviour_parquet_loader::{
         HierarchicalOptimizationConfig, TrainingEpisodeConfig,
     };
-    let v = configuration_object(path)?;
-    let keys = [
+    let mut keys = vec![
         "latent_dimension",
         "generator_hidden",
         "analyzer_hidden",
@@ -353,35 +359,27 @@ fn run_configuration(path: &str) -> Result<BehaviourRunConfig, String> {
         "z0_prior_std",
         "support_hands",
         "query_hands",
-        "blueprint_epochs",
         "blueprint_batch_decisions",
-        "personalization_epochs",
-        "momentary_history_hands",
-        "momentary_epochs",
         "subject_ids",
     ];
-    require_exact_keys(&v, &keys)?;
+    keys.extend_from_slice(phase_keys);
+    require_exact_keys(v, &keys)?;
     let episode = TrainingEpisodeConfig::new(
-        config_usize(&v, "support_hands")?,
-        config_usize(&v, "query_hands")?,
+        config_usize(v, "support_hands")?,
+        config_usize(v, "query_hands")?,
     )
     .map_err(|e| e.to_string())?;
     let optimization =
-        HierarchicalOptimizationConfig::new(config_usize(&v, "blueprint_batch_decisions")?)
+        HierarchicalOptimizationConfig::new(config_usize(v, "blueprint_batch_decisions")?)
             .map_err(|e| e.to_string())?;
-    let personalization_epochs = config_usize(&v, "personalization_epochs")?;
-    let momentary_history = config_usize(&v, "momentary_history_hands")?;
-    let dim = config_usize(&v, "latent_dimension")?;
-    let initial = config_f32_vec(&v, "z0_initial")?;
-    let std = config_f32_vec(&v, "z0_prior_std")?;
-    let subjects = config_unsigned_list(&v, "subject_ids")?;
-    if config_usize(&v, "blueprint_epochs")? == 0
-        || (personalization_epochs == 0 && config_usize(&v, "momentary_epochs")? > 0)
-        || dim == 0
+    let dim = config_usize(v, "latent_dimension")?;
+    let initial = config_f32_vec(v, "z0_initial")?;
+    let std = config_f32_vec(v, "z0_prior_std")?;
+    let subjects = config_unsigned_list(v, "subject_ids")?;
+    if dim == 0
         || initial.len() != dim
         || std.len() != dim
         || subjects.is_empty()
-        || momentary_history > episode.support_hands
         || std.iter().any(|s| *s <= 0.0)
         || [
             "generator_lr",
@@ -392,33 +390,58 @@ fn run_configuration(path: &str) -> Result<BehaviourRunConfig, String> {
             "beta_kl",
         ]
         .iter()
-        .any(|field| match config_float(&v, field) {
-            Ok(x) => x <= 0.0,
-            Err(_) => true,
-        })
+        .any(|field| !config_float(v, field).is_ok_and(|x| x > 0.0))
     {
-        return Err("invalid hierarchical configuration: explicit valid phases, model dimensions, and rates required".into());
+        return Err(
+            "hierarchical initialization requires valid dimensions and positive rates".into(),
+        );
     }
-    Ok(BehaviourRunConfig {
+    Ok(BehaviourInitialization {
         episode,
         optimization,
         latent_dimension: dim,
-        generator_hidden: config_usize(&v, "generator_hidden")?,
-        analyzer_hidden: config_usize(&v, "analyzer_hidden")?,
-        generator_lr: config_float(&v, "generator_lr")?,
-        analyzer_lr: config_float(&v, "analyzer_lr")?,
-        blueprint_lr: config_float(&v, "blueprint_lr")?,
-        baseline_lr: config_float(&v, "baseline_lr")?,
-        baseline_max_step_prior_std: config_float(&v, "baseline_max_step_prior_std")?,
-        beta_kl: config_float(&v, "beta_kl")?,
-        seed: config_u64(&v, "seed")?,
+        generator_hidden: config_usize(v, "generator_hidden")?,
+        analyzer_hidden: config_usize(v, "analyzer_hidden")?,
+        generator_lr: config_float(v, "generator_lr")?,
+        analyzer_lr: config_float(v, "analyzer_lr")?,
+        blueprint_lr: config_float(v, "blueprint_lr")?,
+        baseline_lr: config_float(v, "baseline_lr")?,
+        baseline_max_step_prior_std: config_float(v, "baseline_max_step_prior_std")?,
+        beta_kl: config_float(v, "beta_kl")?,
+        seed: config_u64(v, "seed")?,
         z0_initial: initial,
         z0_prior_std: std,
-        blueprint_epochs: config_usize(&v, "blueprint_epochs")?,
-        personalization_epochs,
-        momentary_history_hands: momentary_history,
-        momentary_epochs: config_usize(&v, "momentary_epochs")?,
         subjects,
+    })
+}
+
+fn run_configuration(path: &str) -> Result<BehaviourRunConfig, String> {
+    let v = configuration_object(path)?;
+    let initial = behaviour_initialization(
+        &v,
+        &[
+            "blueprint_epochs",
+            "personalization_epochs",
+            "momentary_history_hands",
+            "momentary_epochs",
+        ],
+    )?;
+    let blueprint_epochs = config_usize(&v, "blueprint_epochs")?;
+    let personalization_epochs = config_usize(&v, "personalization_epochs")?;
+    let momentary_history_hands = config_usize(&v, "momentary_history_hands")?;
+    let momentary_epochs = config_usize(&v, "momentary_epochs")?;
+    if blueprint_epochs == 0
+        || (personalization_epochs == 0 && momentary_epochs > 0)
+        || momentary_history_hands > initial.episode.support_hands
+    {
+        return Err("invalid hierarchical phase or history budget".into());
+    }
+    Ok(BehaviourRunConfig {
+        initial,
+        blueprint_epochs,
+        personalization_epochs,
+        momentary_history_hands,
+        momentary_epochs,
     })
 }
 
@@ -719,27 +742,22 @@ fn evaluation_partition(
     }
 }
 
-fn train_hierarchical(args: &[String]) -> Result<(), String> {
+fn initialize_hierarchical(
+    run: &BehaviourInitialization,
+    baseline: lechiffre::behavioural::BaselineAdaptationConfig,
+) -> Result<lechiffre::datasets::behaviour_parquet_loader::HierarchicalTrainer, String> {
     use lechiffre::behavioural::{
-        Adam, AnalyzerAdam, BaselineAdaptationConfig, BehaviourBlueprint, BehaviourLatentConfig,
-        NeuralBehaviourAnalyzer, NeuralBehaviourGenerator,
+        Adam, AnalyzerAdam, BehaviourBlueprint, BehaviourLatentConfig, NeuralBehaviourAnalyzer,
+        NeuralBehaviourGenerator,
     };
-    use lechiffre::datasets::behaviour_parquet_loader::{
-        BehaviourParquetDataset, HierarchicalTrainer,
-    };
-    if args.len() != 6 {
-        return Err("usage: --train-behavioural <hierarchical-config.json> <parquet-dir> <manifest.json> <checkpoint-out.json>".into());
-    }
-    if std::path::Path::new(&args[5]).exists() {
-        return Err(format!("checkpoint already exists: {}", args[5]));
-    }
-    let run = run_configuration(&args[2])?;
-    let dataset = BehaviourParquetDataset::open(&args[3]).map_err(|e| e.to_string())?;
-    let partitions = load_verified_partitions(&dataset, &args[4])?;
+    use lechiffre::datasets::behaviour_parquet_loader::HierarchicalTrainer;
+
     let latent = BehaviourLatentConfig::new(run.latent_dimension).map_err(|e| e.to_string())?;
     let blueprint = BehaviourBlueprint::new(
-        latent.profile(run.z0_initial).map_err(|e| e.to_string())?,
-        run.z0_prior_std,
+        latent
+            .profile(run.z0_initial.clone())
+            .map_err(|e| e.to_string())?,
+        run.z0_prior_std.clone(),
     )
     .map_err(|e| e.to_string())?;
     let g = NeuralBehaviourGenerator::initialize(latent, run.generator_hidden, run.seed)
@@ -750,9 +768,7 @@ fn train_hierarchical(args: &[String]) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let go = Adam::new(&g, run.generator_lr).map_err(|e| e.to_string())?;
     let ao = AnalyzerAdam::new(&a, run.analyzer_lr).map_err(|e| e.to_string())?;
-    let baseline = BaselineAdaptationConfig::new(run.baseline_lr, run.baseline_max_step_prior_std)
-        .map_err(|e| e.to_string())?;
-    let mut trainer = HierarchicalTrainer::new(
+    HierarchicalTrainer::new(
         blueprint,
         g,
         a,
@@ -764,13 +780,32 @@ fn train_hierarchical(args: &[String]) -> Result<(), String> {
         run.optimization,
         noise_seed,
     )
+    .map_err(|e| e.to_string())
+}
+
+fn train_hierarchical(args: &[String]) -> Result<(), String> {
+    use lechiffre::behavioural::BaselineAdaptationConfig;
+    if args.len() != 6 {
+        return Err("usage: --train-behavioural <hierarchical-config.json> <parquet-dir> <manifest.json> <checkpoint-out.json>".into());
+    }
+    if std::path::Path::new(&args[5]).exists() {
+        return Err(format!("checkpoint already exists: {}", args[5]));
+    }
+    let run = run_configuration(&args[2])?;
+    let dataset = BehaviourParquetDataset::open(&args[3]).map_err(|e| e.to_string())?;
+    let partitions = load_verified_partitions(&dataset, &args[4])?;
+    let baseline = BaselineAdaptationConfig::new(
+        run.initial.baseline_lr,
+        run.initial.baseline_max_step_prior_std,
+    )
     .map_err(|e| e.to_string())?;
+    let mut trainer = initialize_hierarchical(&run.initial, baseline)?;
     execute_phases(
         &mut trainer,
         &dataset,
         &partitions,
-        run.episode,
-        &run.subjects,
+        run.initial.episode,
+        &run.initial.subjects,
         run.blueprint_epochs,
         run.personalization_epochs,
         run.momentary_history_hands,
@@ -780,7 +815,7 @@ fn train_hierarchical(args: &[String]) -> Result<(), String> {
         let report = trainer
             .evaluate(
                 &dataset,
-                &run.subjects,
+                &run.initial.subjects,
                 &partitions,
                 lechiffre::datasets::behaviour_parquet_loader::EvaluationPartition::Validation,
                 &mut replay_provider(&dataset),
@@ -802,6 +837,171 @@ fn train_hierarchical(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn train_adaptive_blueprint_cli(args: &[String]) -> Result<(), String> {
+    use lechiffre::behavioural::BaselineAdaptationConfig;
+    use lechiffre::datasets::behaviour_parquet_loader::{
+        AdaptiveBlueprintConfig, VerifiedHandChronology,
+    };
+    use std::path::Path;
+
+    if args.len() != 9 {
+        return Err("usage: --train-adaptive-blueprint <initial.json> <campaign.json> <parquet-dir> <manifest.json> <chronology.json> <new-checkpoint.json> <new-training-report.jsonl>".into());
+    }
+    let checkpoint = Path::new(&args[7]);
+    let report_path = Path::new(&args[8]);
+    if checkpoint == report_path || checkpoint.exists() || report_path.exists() {
+        return Err("adaptive campaign requires two distinct, new output paths".into());
+    }
+    let initial = behaviour_initialization(&configuration_object(&args[2])?, &[])?;
+    let config = AdaptiveBlueprintConfig::from_value(&configuration_object(&args[3])?)
+        .map_err(|e| e.to_string())?;
+    let dataset = BehaviourParquetDataset::open(&args[4]).map_err(|e| e.to_string())?;
+    let partitions = load_verified_partitions(&dataset, &args[5])?;
+    let chronology =
+        VerifiedHandChronology::read(&args[6], &dataset, &partitions).map_err(|e| e.to_string())?;
+    let baseline = BaselineAdaptationConfig::isotropic(
+        initial.baseline_lr,
+        initial.baseline_max_step_prior_std,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut trainer = initialize_hierarchical(&initial, baseline)?;
+    commit_new_jsonl(report_path, |writer| {
+        trainer
+            .train_adaptive_blueprint(
+                &dataset,
+                &partitions,
+                &chronology,
+                &initial.subjects,
+                initial.episode,
+                &config,
+                &mut replay_provider(&dataset),
+                writer,
+            )
+            .map_err(|e| e.to_string())
+    })?;
+    trainer
+        .save_checkpoint(checkpoint)
+        .map_err(|e| e.to_string())
+}
+
+struct AdaptiveReplayInputs {
+    dataset: BehaviourParquetDataset,
+    partitions: lechiffre::datasets::behaviour_parquet_loader::DatasetPartitions,
+    chronology: lechiffre::datasets::behaviour_parquet_loader::VerifiedHandChronology,
+    campaign: lechiffre::datasets::behaviour_parquet_loader::AdaptiveBlueprintConfig,
+    replay: lechiffre::datasets::behaviour_parquet_loader::AdaptiveReplayConfig,
+}
+
+fn adaptive_replay_inputs(paths: &[String]) -> Result<AdaptiveReplayInputs, String> {
+    use lechiffre::datasets::behaviour_parquet_loader::{
+        AdaptiveBlueprintConfig, AdaptiveReplayConfig, VerifiedHandChronology,
+    };
+
+    let [campaign, data, manifest, chronology, replay] = paths else {
+        return Err("expected the campaign, Parquet, manifest, chronology and replay paths".into());
+    };
+    let campaign = AdaptiveBlueprintConfig::from_value(&configuration_object(campaign)?)
+        .map_err(|e| e.to_string())?;
+    let dataset = BehaviourParquetDataset::open(data).map_err(|e| e.to_string())?;
+    let partitions = load_verified_partitions(&dataset, manifest)?;
+    let chronology = VerifiedHandChronology::read(chronology, &dataset, &partitions)
+        .map_err(|e| e.to_string())?;
+    let replay = AdaptiveReplayConfig::from_value(&configuration_object(replay)?)
+        .map_err(|e| e.to_string())?;
+    Ok(AdaptiveReplayInputs {
+        dataset,
+        partitions,
+        chronology,
+        campaign,
+        replay,
+    })
+}
+
+fn generate_hand_chronology_cli(args: &[String]) -> Result<(), String> {
+    use lechiffre::datasets::behaviour_parquet_loader::{
+        DatasetPartitions, VerifiedHandChronology,
+    };
+    use std::path::{Path, PathBuf};
+
+    if args.len() < 7 || !(args.len() - 5).is_multiple_of(2) {
+        return Err("usage: --generate-hand-chronology <parquet-dir> <manifest.json> <new-chronology.json> <source.csv|source.json> <session-id> [...]".into());
+    }
+    let output = Path::new(&args[4]);
+    if output.exists() {
+        return Err(format!("chronology already exists: {}", output.display()));
+    }
+    let dataset = BehaviourParquetDataset::open(&args[2]).map_err(|e| e.to_string())?;
+    let partitions =
+        DatasetPartitions::read_manifest(&dataset, &args[3]).map_err(|e| e.to_string())?;
+    let sources = args[5..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| (PathBuf::from(pair[0].as_str()), pair[1].clone()))
+        .collect::<Vec<_>>();
+    let chronology = VerifiedHandChronology::generate(&dataset, &partitions, &sources)
+        .map_err(|e| e.to_string())?;
+    commit_new_json(output, &chronology)
+}
+
+fn replay_adaptive_blueprint_cli(args: &[String]) -> Result<(), String> {
+    use lechiffre::datasets::behaviour_parquet_loader::HierarchicalTrainer;
+    use std::path::Path;
+
+    if args.len() != 9 {
+        return Err("usage: --replay-adaptive-blueprint <checkpoint.json> <campaign.json> <parquet-dir> <manifest.json> <chronology.json> <replay.json> <new-report.jsonl>".into());
+    }
+    let trainer = HierarchicalTrainer::load_checkpoint(&args[2]).map_err(|e| e.to_string())?;
+    let input = adaptive_replay_inputs(&args[3..8])?;
+    commit_new_jsonl(Path::new(&args[8]), |writer| {
+        trainer
+            .write_adaptive_replay(
+                &input.dataset,
+                &input.partitions,
+                &input.chronology,
+                &input.campaign,
+                &input.replay,
+                &mut replay_provider(&input.dataset),
+                writer,
+            )
+            .map_err(|e| e.to_string())
+    })
+}
+
+fn calibrate_adaptive_radius_cli(args: &[String]) -> Result<(), String> {
+    use lechiffre::datasets::behaviour_parquet_loader::HierarchicalTrainer;
+    use std::path::Path;
+
+    if args.len() != 11 {
+        return Err("usage: --calibrate-adaptive-radius <v14.json> <b100.json> <campaign.json> <parquet-dir> <manifest.json> <chronology.json> <validation-replay.json> <radius-multipliers> <new-report.jsonl>".into());
+    }
+    let v14 = HierarchicalTrainer::load_checkpoint(&args[2]).map_err(|e| e.to_string())?;
+    let b100 = HierarchicalTrainer::load_checkpoint(&args[3]).map_err(|e| e.to_string())?;
+    let input = adaptive_replay_inputs(&args[4..9])?;
+    let multipliers = args[9]
+        .split(',')
+        .map(|multiplier| {
+            multiplier
+                .parse::<f64>()
+                .map_err(|_| format!("invalid radius multiplier {multiplier}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    commit_new_jsonl(Path::new(&args[10]), |writer| {
+        v14.write_adaptive_radius_calibration(
+            &b100,
+            &input.dataset,
+            &input.partitions,
+            &input.chronology,
+            &input.campaign,
+            &input.replay,
+            &multipliers,
+            &mut replay_provider(&input.dataset),
+            writer,
+        )
+        .map_err(|e| e.to_string())
+    })
+}
+
 fn resume_hierarchical(args: &[String]) -> Result<(), String> {
     use lechiffre::datasets::behaviour_parquet_loader::{
         BehaviourParquetDataset, HierarchicalTrainer,
@@ -813,6 +1013,9 @@ fn resume_hierarchical(args: &[String]) -> Result<(), String> {
         return Err(format!("checkpoint already exists: {}", args[5]));
     }
     let mut trainer = HierarchicalTrainer::load_checkpoint(&args[2]).map_err(|e| e.to_string())?;
+    if trainer.is_adaptive_blueprint() {
+        return Err("the adaptive Blueprint campaign is sealed".into());
+    }
     let dataset = BehaviourParquetDataset::open(&args[3]).map_err(|e| e.to_string())?;
     let partitions = load_verified_partitions(&dataset, &args[4])?;
     let config = resume_configuration(&args[6])?;
@@ -1461,6 +1664,10 @@ async fn main() {
             }
             "--diagnose-canonical-latent-speed" => Some(diagnose_canonical_latent_speed_cli(&args)),
             "--train-behavioural" => Some(train_hierarchical(&args)),
+            "--generate-hand-chronology" => Some(generate_hand_chronology_cli(&args)),
+            "--train-adaptive-blueprint" => Some(train_adaptive_blueprint_cli(&args)),
+            "--calibrate-adaptive-radius" => Some(calibrate_adaptive_radius_cli(&args)),
+            "--replay-adaptive-blueprint" => Some(replay_adaptive_blueprint_cli(&args)),
             "--resume-behavioural" => Some(resume_hierarchical(&args)),
             "--evaluate-behavioural" => Some(evaluate_hierarchical(&args)),
             "--evaluate-blueprint" => Some(evaluate_blueprint_cli(&args)),

@@ -4,8 +4,8 @@
 //! of subject decisions. Every score is computed with the pre-update Z1 and
 //! the pre-existing Generator. Future hands cannot enter this operation.
 //!
-//! The uncertainty update is a **diagonal empirical-Fisher approximation**,
-//! not an exact Bayesian posterior or a calibrated confidence certificate.
+//! Precision summarizes the observed scores. V13 accumulates their squares
+//! per coordinate. The adaptive Blueprint uses scalar precision in prior units.
 use super::checkpoint::{exact_keys, float_array, unsigned};
 use serde_json::{Value, json};
 use std::fmt;
@@ -23,9 +23,10 @@ use super::{
 pub struct BaselineAdaptationConfig {
     /// Multiplier of the precision-preconditioned negative log-likelihood step.
     learning_rate: f64,
-    /// Maximum coordinate movement per observed hand, expressed in the original
-    /// Z0 prior standard deviation for that coordinate.
+    /// Trust radius in prior standard deviation units. V13 applies it to
+    /// individual coordinates. The adaptive Blueprint applies it to the vector.
     max_step_prior_std: f64,
+    isotropic: bool,
 }
 
 impl BaselineAdaptationConfig {
@@ -43,8 +44,23 @@ impl BaselineAdaptationConfig {
         Ok(Self {
             learning_rate,
             max_step_prior_std,
+            isotropic: false,
         })
     }
+    /// Scalar precision and a smooth Euclidean trust radius in prior units.
+    pub fn isotropic(
+        learning_rate: f64,
+        max_step_prior_std: f64,
+    ) -> Result<Self, BaselineAdaptationError> {
+        let mut config = Self::new(learning_rate, max_step_prior_std)?;
+        config.isotropic = true;
+        Ok(config)
+    }
+
+    pub fn uses_isotropic_precision(&self) -> bool {
+        self.isotropic
+    }
+
     pub fn learning_rate(&self) -> f64 {
         self.learning_rate
     }
@@ -68,6 +84,10 @@ pub struct PlayerBaselineState {
 impl PlayerBaselineState {
     pub fn baseline(&self) -> &PlayerBaseline {
         &self.baseline
+    }
+
+    pub fn precision(&self) -> &[f64] {
+        &self.precision
     }
 
     pub fn last_hand_index(&self) -> Option<u64> {
@@ -134,22 +154,22 @@ impl PlayerBaselineState {
         let mut name = destination.as_os_str().to_os_string();
         name.push(".inprogress");
         let temporary = PathBuf::from(name);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
         let result = (|| -> Result<(), BaselineStateStorageError> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)?;
             serde_json::to_writer_pretty(&mut file, &value)?;
             file.write_all(b"\n")?;
             file.sync_all()?;
             fs::hard_link(&temporary, destination)?;
-            fs::remove_file(&temporary)?;
             Ok(())
         })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result
+        drop(file);
+        let removed = fs::remove_file(&temporary);
+        result?;
+        removed?;
+        Ok(())
     }
 
     pub fn load_checkpoint(
@@ -244,6 +264,9 @@ impl PlayerBaselineState {
         state.last_hand_index = last;
         state.processed_before_hand_index = processed;
         state.validate_state()?;
+        adapter
+            .validate_player_state(&state)
+            .map_err(|err| BaselineStateStorageError::InvalidState(err.to_string()))?;
         Ok(state)
     }
 
@@ -296,6 +319,94 @@ pub struct BaselineHandReport {
     pub decisions: usize,
     pub mean_nll_before: f64,
     pub mean_step_norm: f64,
+    /// Whether the nominal update would exceed the configured trust limit.
+    pub step_limited: bool,
+}
+
+/// Differential of the production update in coordinates measured in prior
+/// standard deviations. Only these statistics are retained on the episode tape.
+pub(crate) struct ScalarStep {
+    gradient: Vec<Vec<f64>>,
+    mean: Vec<f64>,
+    precision: f64,
+    denominator: f64,
+    rate: f64,
+    radius: f64,
+}
+
+impl ScalarStep {
+    fn from_scores(
+        gradient: Vec<Vec<f64>>,
+        previous_precision: f64,
+        config: BaselineAdaptationConfig,
+    ) -> Result<Self, BaselineAdaptationError> {
+        let dim = gradient[0].len();
+        let divisor = gradient.len() as f64;
+        let mut mean = vec![0.0; dim];
+        let mut precision = previous_precision;
+        for row in &gradient {
+            for (m, &g) in mean.iter_mut().zip(row) {
+                *m += g / divisor;
+                precision += g * g / (divisor * dim as f64);
+            }
+        }
+        let rate = config.learning_rate;
+        let radius = config.max_step_prior_std;
+        let denominator = precision.hypot(rate / radius * l2(&mean));
+        if !denominator.is_finite() || !precision.is_finite() {
+            return Err(BaselineAdaptationError::NonFiniteUpdate);
+        }
+        Ok(Self {
+            gradient,
+            mean,
+            precision,
+            denominator,
+            rate,
+            radius,
+        })
+    }
+
+    pub(crate) fn pullback(&self, latent: &[f64], precision: f64) -> (Vec<Vec<f64>>, f64) {
+        let d = self.mean.len() as f64;
+        let n = self.gradient.len() as f64;
+        let inverse = self.denominator.recip();
+        let alignment = latent
+            .iter()
+            .zip(&self.mean)
+            .map(|(a, m)| a * m)
+            .sum::<f64>();
+        let common = self.rate * inverse * alignment;
+        let precision = precision + common * (self.precision * inverse) * inverse;
+        let ratio = self.rate / self.radius * inverse;
+        let mean_adjoint: Vec<_> = latent
+            .iter()
+            .zip(&self.mean)
+            .map(|(a, m)| -self.rate * inverse * a + common * ratio * ratio * m)
+            .collect();
+        let score_adjoint = self
+            .gradient
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .zip(&mean_adjoint)
+                    .map(|(g, m)| (m + 2.0 * precision * g / d) / n)
+                    .collect()
+            })
+            .collect();
+        (score_adjoint, precision)
+    }
+
+    fn limited(&self) -> bool {
+        self.rate * l2(&self.mean) / self.precision > self.radius
+    }
+
+    fn displacement(&self, i: usize) -> f64 {
+        -self.rate / self.denominator * self.mean[i]
+    }
+}
+
+pub(crate) fn l2(values: &[f64]) -> f64 {
+    values.iter().fold(0.0_f64, |norm, &x| norm.hypot(x))
 }
 
 /// A blueprint-bound online optimizer for individual Z1 values.
@@ -358,6 +469,20 @@ impl PlayerBaselineAdapter {
         {
             return Err(BaselineAdaptationError::BlueprintMismatch);
         }
+        if self.config.isotropic {
+            let scalar = state.precision[0] / self.initial_precision[0];
+            if !scalar.is_finite()
+                || scalar < 1.0 - 1e-12
+                || state.baseline.observed_hands() == 0 && (scalar - 1.0).abs() > 1e-12
+                || state
+                    .precision
+                    .iter()
+                    .zip(&self.initial_precision)
+                    .any(|(&p, &p0)| (p / p0 - scalar).abs() > 1e-12 * scalar)
+            {
+                return Err(BaselineAdaptationError::InvalidStatePrecision);
+            }
+        }
         Ok(())
     }
 
@@ -373,11 +498,35 @@ impl PlayerBaselineAdapter {
         hand_index: u64,
         decisions: &[(GeneratorObservation, LegalActionSpace)],
     ) -> Result<BaselineHandReport, BaselineAdaptationError> {
-        if state.blueprint != self.blueprint
-            || state.precision.len() != self.initial_precision.len()
-        {
-            return Err(BaselineAdaptationError::BlueprintMismatch);
+        self.adapt(state, generator, hand_index, decisions)
+            .map(|(report, _)| report)
+    }
+
+    pub(crate) fn adapt_scalar_hand(
+        &self,
+        state: &mut PlayerBaselineState,
+        generator: &NeuralBehaviourGenerator,
+        hand_index: u64,
+        decisions: &[(GeneratorObservation, LegalActionSpace)],
+    ) -> Result<(BaselineHandReport, ScalarStep), BaselineAdaptationError> {
+        if !self.config.isotropic {
+            return Err(BaselineAdaptationError::InvalidConfiguration);
         }
+        let (report, trace) = self.adapt(state, generator, hand_index, decisions)?;
+        Ok((
+            report,
+            trace.expect("the scalar optimizer always records its update"),
+        ))
+    }
+
+    fn adapt(
+        &self,
+        state: &mut PlayerBaselineState,
+        generator: &NeuralBehaviourGenerator,
+        hand_index: u64,
+        decisions: &[(GeneratorObservation, LegalActionSpace)],
+    ) -> Result<(BaselineHandReport, Option<ScalarStep>), BaselineAdaptationError> {
+        self.validate_player_state(state)?;
         if generator.latent_config().dimension() != self.blueprint.centre().dimension() {
             return Err(BaselineAdaptationError::LatentDimensionMismatch);
         }
@@ -414,6 +563,7 @@ impl PlayerBaselineAdapter {
         let mut summed_gradients = vec![0.0_f64; dim];
         let mut summed_square_gradients = vec![0.0_f64; dim];
         let mut total_nll = 0.0;
+        let mut standardized = Vec::new();
         for (observation, legal) in decisions {
             // This validates the observation against the *exact* legal space;
             // no legality or missing response is synthesized from target data.
@@ -423,29 +573,56 @@ impl PlayerBaselineAdapter {
                 legal,
             )?;
             total_nll += loss.total;
-            for ((sum, square), &grad) in summed_gradients
-                .iter_mut()
-                .zip(&mut summed_square_gradients)
-                .zip(&loss.latent_gradient)
-            {
-                let grad = f64::from(grad);
-                *sum += grad;
-                *square += grad * grad;
+            if self.config.isotropic {
+                standardized.push(
+                    loss.latent_gradient
+                        .iter()
+                        .zip(self.blueprint.prior_std())
+                        .map(|(&g, &s)| f64::from(g) * f64::from(s))
+                        .collect::<Vec<_>>(),
+                );
+            } else {
+                for ((sum, square), &grad) in summed_gradients
+                    .iter_mut()
+                    .zip(&mut summed_square_gradients)
+                    .zip(&loss.latent_gradient)
+                {
+                    let grad = f64::from(grad);
+                    *sum += grad;
+                    *square += grad * grad;
+                }
             }
         }
         let divisor = decisions.len() as f64;
+        let scalar = if self.config.isotropic {
+            Some(ScalarStep::from_scores(
+                standardized,
+                state.precision[0] / self.initial_precision[0],
+                self.config,
+            )?)
+        } else {
+            None
+        };
         let mut next_values = Vec::with_capacity(dim);
         let mut next_std = Vec::with_capacity(dim);
         let mut next_precision = Vec::with_capacity(dim);
         let mut squared_step = 0.0;
+        let mut step_limited = scalar.as_ref().is_some_and(ScalarStep::limited);
         for i in 0..dim {
-            let information = summed_square_gradients[i] / divisor;
-            let precision = state.precision[i] + information;
-            let gradient = summed_gradients[i] / divisor;
-            let max_step =
-                self.config.max_step_prior_std * f64::from(self.blueprint.prior_std()[i]);
-            let delta =
-                (-self.config.learning_rate * gradient / precision).clamp(-max_step, max_step);
+            let prior_std = f64::from(self.blueprint.prior_std()[i]);
+            let (precision, delta) = if let Some(step) = &scalar {
+                (
+                    self.initial_precision[i] * step.precision,
+                    prior_std * step.displacement(i),
+                )
+            } else {
+                let precision = state.precision[i] + summed_square_gradients[i] / divisor;
+                let gradient = summed_gradients[i] / divisor;
+                let max_step = self.config.max_step_prior_std * prior_std;
+                let nominal = -self.config.learning_rate * gradient / precision;
+                step_limited |= nominal.abs() > max_step;
+                (precision, nominal.clamp(-max_step, max_step))
+            };
             let value = f64::from(state.baseline.profile().as_slice()[i]) + delta;
             let std = 1.0 / precision.sqrt();
             if !precision.is_finite()
@@ -485,19 +662,24 @@ impl PlayerBaselineAdapter {
         updated.last_hand_index = Some(hand_index);
         updated.observed_decisions = observed_decisions;
         *state = updated;
-        Ok(BaselineHandReport {
-            hand_index,
-            observed_hands: count,
-            decisions: decisions.len(),
-            mean_nll_before: mean_nll,
-            mean_step_norm,
-        })
+        Ok((
+            BaselineHandReport {
+                hand_index,
+                observed_hands: count,
+                decisions: decisions.len(),
+                mean_nll_before: mean_nll,
+                mean_step_norm,
+                step_limited,
+            },
+            scalar,
+        ))
     }
 }
 
 #[derive(Debug)]
 pub enum BaselineAdaptationError {
     InvalidConfiguration,
+    InvalidStatePrecision,
     InvalidBlueprint,
     BlueprintMismatch,
     LatentDimensionMismatch,
@@ -623,6 +805,51 @@ mod tests {
             raise: None,
         };
         (observation, legal)
+    }
+
+    #[test]
+    fn scalar_update_is_rotation_equivariant_and_has_the_documented_pullback() {
+        let cfg = BaselineAdaptationConfig::isotropic(0.4, 0.1).unwrap();
+        let raw = vec![vec![0.2, -0.1], vec![0.7, 0.5]];
+        let rotate = |v: &[f64]| {
+            vec![
+                (v[0] - v[1]) / 2.0_f64.sqrt(),
+                (v[0] + v[1]) / 2.0_f64.sqrt(),
+            ]
+        };
+        let step = ScalarStep::from_scores(raw.clone(), 1.5, cfg).unwrap();
+        let rotated =
+            ScalarStep::from_scores(raw.iter().map(|v| rotate(v)).collect(), 1.5, cfg).unwrap();
+        let delta = [step.displacement(0), step.displacement(1)];
+        assert!(l2(&delta) < cfg.max_step_prior_std());
+        assert!((step.precision - rotated.precision).abs() < 1e-12);
+        for (i, expected) in rotate(&delta).into_iter().enumerate() {
+            assert!((rotated.displacement(i) - expected).abs() < 1e-12);
+        }
+
+        let output_adjoint = [0.3, -0.7];
+        let p_adjoint = 0.8;
+        let (gradient, precision) = step.pullback(&output_adjoint, p_adjoint);
+        let objective = |step: ScalarStep| {
+            output_adjoint[0] * step.displacement(0)
+                + output_adjoint[1] * step.displacement(1)
+                + p_adjoint * step.precision
+        };
+        let eps = 1e-5;
+        for (row, adjoints) in gradient.iter().enumerate() {
+            for (col, expected) in adjoints.iter().enumerate() {
+                let mut plus = raw.clone();
+                let mut minus = raw.clone();
+                plus[row][col] += eps;
+                minus[row][col] -= eps;
+                let positive = objective(ScalarStep::from_scores(plus, 1.5, cfg).unwrap());
+                let negative = objective(ScalarStep::from_scores(minus, 1.5, cfg).unwrap());
+                assert!((expected - (positive - negative) / (2.0 * eps)).abs() < 1e-8);
+            }
+        }
+        let positive = objective(ScalarStep::from_scores(raw.clone(), 1.5 + eps, cfg).unwrap());
+        let negative = objective(ScalarStep::from_scores(raw, 1.5 - eps, cfg).unwrap());
+        assert!((precision - (positive - negative) / (2.0 * eps)).abs() < 1e-8);
     }
 
     #[test]
