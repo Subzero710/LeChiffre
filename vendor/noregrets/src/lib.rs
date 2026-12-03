@@ -8,6 +8,8 @@ pub mod br;
 pub mod cards;
 pub mod cfr;
 pub mod clone;
+#[cfg(feature = "cuda")]
+mod cuda_equity;
 pub mod distill;
 pub mod engine;
 pub mod eval;

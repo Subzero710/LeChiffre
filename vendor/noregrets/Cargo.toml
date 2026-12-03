@@ -5,6 +5,9 @@ edition = "2021"
 license = "MIT"
 description = "Pluribus-style 2-6 player no-limit hold'em bot (6-max primary): Linear MCCFR blueprint + online subgame resolving"
 
+[features]
+cuda = ["rs_poker/cuda"]
+
 [dependencies]
 rs_poker = { path = "../rs-poker", default-features = false, features = ["arena", "serde"] }
 futures-executor = "0.3"

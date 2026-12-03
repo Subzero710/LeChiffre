@@ -362,6 +362,8 @@ pub struct Abstraction {
     river_boards: DashMap<u64, std::sync::Arc<Vec<u16>>, ahash::RandomState>,
     /// Previous-round context, required when `centroids.is_strategic()`.
     strat: Option<StratCtx>,
+    #[cfg(feature = "cuda")]
+    cuda: Option<crate::cuda_equity::CudaEquity>,
 }
 
 impl Abstraction {
@@ -379,7 +381,34 @@ impl Abstraction {
             canon: DashMap::with_hasher(ahash::RandomState::new()),
             river_boards: DashMap::with_hasher(ahash::RandomState::new()),
             strat: None,
+            #[cfg(feature = "cuda")]
+            cuda: None,
         }
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn enable_cuda_training(&mut self) -> Result<(), String> {
+        if self.centroids.is_some()
+            || self.strat.is_some()
+            || !(1..=crate::cuda_equity::CudaEquity::MAX_ROLLOUTS).contains(&self.cfg.equity_rollouts)
+        {
+            return Err("unsupported equity configuration for CUDA training".into());
+        }
+        self.cuda = Some(crate::cuda_equity::CudaEquity::new()?);
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn finish_cuda_training(&mut self) -> Result<(), String> {
+        let error = self.cuda_training_error().map(str::to_owned);
+        self.cuda = None;
+        error.map_or(Ok(()), Err)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[doc(hidden)]
+    pub fn cuda_training_error(&self) -> Option<&str> {
+        self.cuda.as_ref().and_then(|gpu| gpu.error())
     }
 
     /// Precompute the flop and turn bucket of every suit-canonical (hole,
@@ -668,7 +697,7 @@ impl Abstraction {
                 nearest_centroid(&q, cents)
             }
             None => {
-                let eq = equity_vs_random(hole, board, self.cfg.equity_rollouts, &mut krng);
+                let eq = self.raw_equity(hole, board, &mut krng);
                 ((eq * nb as f64) as u16).min(nb - 1)
             }
         };
@@ -679,6 +708,31 @@ impl Abstraction {
             self.canon.insert(ckey, b);
         }
         b
+    }
+
+    fn raw_equity(&self, hole: [Card; 2], board: &[Card], rng: &mut SmallRng) -> f64 {
+        let rollouts = self.cfg.equity_rollouts;
+        #[cfg(feature = "cuda")]
+        if let Some(gpu) = self.cuda.as_ref().filter(|gpu| gpu.error().is_none()) {
+            // Use the CPU sampler and its existing order, including the RNG
+            // state for the next partial shuffle. Only rank the deals on CUDA.
+            let mut draws = rng.clone();
+            let mut hands = Vec::with_capacity(2 * rollouts as usize);
+            for_each_equity_rollout(hole, board, rollouts, &mut draws, |opponent, board| {
+                for cards in [hole, opponent] {
+                    hands.push([
+                        cards[0], cards[1], board[0], board[1], board[2], board[3], board[4],
+                    ].map(crate::engine::to_rs_card));
+                }
+            });
+            if let Ok(points) = gpu.points(hands) {
+                *rng = draws;
+                return points as f64 / (2.0 * f64::from(rollouts));
+            }
+            // Complete the current traversal using the same draws. The trainer
+            // stops at the next traversal boundary and reports the CUDA error.
+        }
+        equity_vs_random(hole, board, rollouts, rng)
     }
 
     /// Exact river bucket via a per-board table: suit-canonicalize the
@@ -966,8 +1020,27 @@ fn build_river_table(board: &[Card], nb: u16) -> Vec<u16> {
 /// with random board runout. Ties count half.
 fn equity_vs_random(hole: [Card; 2], board: &[Card], rollouts: u32, rng: &mut SmallRng) -> f64 {
     use crate::eval::eval_hole_board;
-    use rand::Rng;
+    let mut score = 0.0f64;
+    for_each_equity_rollout(hole, board, rollouts, rng, |opp, full_board| {
+        let ours = eval_hole_board(&hole, full_board);
+        let theirs = eval_hole_board(&opp, full_board);
+        if ours > theirs {
+            score += 1.0;
+        } else if ours == theirs {
+            score += 0.5;
+        }
+    });
+    score / rollouts as f64
+}
 
+fn for_each_equity_rollout(
+    hole: [Card; 2],
+    board: &[Card],
+    rollouts: u32,
+    rng: &mut SmallRng,
+    mut score: impl FnMut([Card; 2], &[Card; 5]),
+) {
+    use rand::Rng;
     let mut used = [false; 52];
     used[hole[0] as usize] = true;
     used[hole[1] as usize] = true;
@@ -988,7 +1061,6 @@ fn equity_vs_random(hole: [Card; 2], board: &[Card], rollouts: u32, rng: &mut Sm
     let mut full_board = [0u8; 5];
     full_board[..board.len()].copy_from_slice(board);
 
-    let mut score = 0.0f64;
     for _ in 0..rollouts {
         // Partial Fisher-Yates: draw `draw` cards from rem.
         for k in 0..draw {
@@ -999,15 +1071,8 @@ fn equity_vs_random(hole: [Card; 2], board: &[Card], rollouts: u32, rng: &mut Sm
         for i in 0..need_board {
             full_board[board.len() + i] = rem[2 + i];
         }
-        let ours = eval_hole_board(&hole, &full_board);
-        let theirs = eval_hole_board(&opp, &full_board);
-        if ours > theirs {
-            score += 1.0;
-        } else if ours == theirs {
-            score += 0.5;
-        }
+        score(opp, &full_board);
     }
-    score / rollouts as f64
 }
 
 /// Quantile vector of the hand's river-equity distribution: sample `runouts`
@@ -1316,6 +1381,38 @@ pub(crate) fn kmedians(points: &[Vec<f32>], k: usize, iters: usize, seed: u64) -
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires a CUDA-capable GPU and driver"]
+    fn cuda_raw_equity_matches_cpu_with_identical_draws() {
+        use super::*;
+        use rand::{RngCore, SeedableRng, seq::SliceRandom};
+
+        let cpu = Abstraction::new(AbsConfig {
+            equity_rollouts: 64,
+            ..AbsConfig::default()
+        });
+        let mut gpu = Abstraction::new(cpu.cfg.clone());
+        gpu.enable_cuda_training().unwrap();
+        let mut deal_rng = SmallRng::seed_from_u64(42);
+        for seed in 0..512 {
+            let mut deck = crate::cards::fresh_deck();
+            deck.shuffle(&mut deal_rng);
+            let hole = [deck[0], deck[1]];
+            for board in [&deck[2..5], &deck[2..6]] {
+                let mut left = SmallRng::seed_from_u64(seed);
+                let mut right = left.clone();
+                assert_eq!(
+                    cpu.raw_equity(hole, board, &mut left),
+                    gpu.raw_equity(hole, board, &mut right),
+                    "seed {seed}, hole {hole:?}, board {board:?}"
+                );
+                assert_eq!(left.next_u64(), right.next_u64());
+            }
+        }
+        gpu.finish_cuda_training().unwrap();
+    }
+
     use super::*;
     use crate::cards::{fresh_deck, make_card, parse_cards};
     use crate::engine::{HandConfig, PlayerAction};

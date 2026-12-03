@@ -79,6 +79,31 @@ impl AgentReference {
         num_players: usize,
         threads: usize,
     ) -> Result<Self, String> {
+        Self::train_for_players_with_backend(iterations, seed, stack, num_players, threads, false)
+    }
+
+    pub fn train_for_players_with_cuda(
+        iterations: u64,
+        seed: u64,
+        stack: u32,
+        num_players: usize,
+        threads: usize,
+    ) -> Result<Self, String> {
+        Self::train_for_players_with_backend(iterations, seed, stack, num_players, threads, true)
+    }
+
+    fn train_for_players_with_backend(
+        iterations: u64,
+        seed: u64,
+        stack: u32,
+        num_players: usize,
+        threads: usize,
+        cuda: bool,
+    ) -> Result<Self, String> {
+        #[cfg(not(feature = "cuda"))]
+        if cuda {
+            return Err("CUDA requires rebuilding lechiffre-noregrets with --features cuda".into());
+        }
         if iterations == 0
             || threads == 0
             || stack <= 2
@@ -96,11 +121,23 @@ impl AgentReference {
             .map_err(|e| e.to_string())?;
         let training_threads = pool.current_num_threads();
         pool.install(|| {
-            let abs = Arc::new(Abstraction::new(AbsConfig {
+            let abs = Abstraction::new(AbsConfig {
                 cache_cap: 200_000,
                 equity_rollouts: 64,
                 ..AbsConfig::default()
-            }));
+            });
+            #[cfg(feature = "cuda")]
+            let abs = {
+                let mut abs = abs;
+                if cuda {
+                    abs.enable_cuda_training()?;
+                    eprintln!("CUDA active : classement des mains pour l'équité flop/turn.");
+                }
+                abs
+            };
+            let abs = Arc::new(abs);
+            #[cfg(feature = "cuda")]
+            let mut abs = abs;
             let cfg = TrainConfig {
                 hand: HandConfig {
                     num_players,
@@ -115,7 +152,18 @@ impl AgentReference {
             trainer.run(iterations, &|done| {
                 eprintln!("NoRegrets Agent : {done}/{iterations}")
             });
+            #[cfg(feature = "cuda")]
+            if let Some(error) = abs.cuda_training_error() {
+                return Err(error.to_owned());
+            }
             let bp = trainer.to_blueprint();
+            #[cfg(feature = "cuda")]
+            if cuda {
+                drop(trainer);
+                Arc::get_mut(&mut abs)
+                    .ok_or("training abstraction is still shared")?
+                    .finish_cuda_training()?;
+            }
             Ok(Self {
                 policy: Policy::new(bp, abs),
                 metadata: AgentMetadata {

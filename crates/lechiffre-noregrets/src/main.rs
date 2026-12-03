@@ -24,6 +24,9 @@ enum Command {
         /// Threads d'entrainement ; par defaut, parallelisme disponible.
         #[arg(long)]
         threads: Option<NonZeroUsize>,
+        /// Accélère le calcul d'équité flop/turn avec CUDA (feature Cargo cuda).
+        #[arg(long)]
+        cuda: bool,
         #[arg(long, default_value = "runs/noregrets")]
         out: PathBuf,
     },
@@ -76,15 +79,22 @@ async fn run() -> Result<(), String> {
             stack,
             players,
             threads,
+            cuda,
             out,
         } => {
             let threads = threads.map(NonZeroUsize::get).unwrap_or_else(|| {
                 std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
             });
             eprintln!("Entrainement NoRegrets : {threads} thread(s), {iterations} parcours.");
-            let r = AgentReference::train_for_players_with_threads(
-                iterations, seed, stack, players, threads,
-            )?;
+            let r = if cuda {
+                AgentReference::train_for_players_with_cuda(
+                    iterations, seed, stack, players, threads,
+                )?
+            } else {
+                AgentReference::train_for_players_with_threads(
+                    iterations, seed, stack, players, threads,
+                )?
+            };
             r.save(&out)?;
             println!(
                 "NoRegrets Agent sauvegarde : {} ; {players} joueurs, {} BB, relances libres",

@@ -5,6 +5,7 @@ edition = "2024"
 default-run = "lechiffre-noregrets"
 
 [features]
+cuda = ["noregrets/cuda"]
 gui = ["dep:ratatui", "dep:crossterm", "dep:tachyonfx", "dep:tempfile", "dep:tracing", "dep:thiserror"]
 
 [dependencies]

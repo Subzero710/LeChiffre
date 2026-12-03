@@ -48,3 +48,6 @@ mod card_bit_set;
 pub use self::player_bit_set::{ActivePlayerBitSetIter, PlayerBitSet};
 // Export the bit set and the iterator used for cards (52 cards so u64 backed)
 pub use self::card_bit_set::{CardBitSet, CardBitSetIter};
+#[cfg(feature = "cuda")]
+#[doc(hidden)]
+pub mod cuda;

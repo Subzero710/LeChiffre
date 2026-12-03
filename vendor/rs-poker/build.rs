@@ -822,6 +822,62 @@ fn main() {
 
     let dest = Path::new(&env::var("OUT_DIR").unwrap()).join("eval_tables.rs");
     fs::write(dest, out).unwrap();
+    if env::var_os("CARGO_FEATURE_CUDA").is_some() {
+        build_cuda();
+    }
+}
+
+fn build_cuda() {
+    use std::{path::PathBuf, process::Command};
+
+    for var in ["CUDA_HOME", "NVCC", "LECHIFFRE_CUDA_ARCH"] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
+    for source in ["src/core/cuda_rank.cu", "src/core/cuda_rank.h"] {
+        println!("cargo:rerun-if-changed={source}");
+    }
+    assert_eq!(
+        env::var("TARGET").unwrap(),
+        "x86_64-unknown-linux-gnu",
+        "the optional CUDA feature currently builds on x86-64 Linux"
+    );
+    let toolkit = PathBuf::from(env::var_os("CUDA_HOME").unwrap_or("/usr/local/cuda".into()));
+    let nvcc = env::var_os("NVCC").map(PathBuf::from).unwrap_or_else(|| {
+        let installed = toolkit.join("bin/nvcc");
+        if installed.is_file() {
+            installed
+        } else {
+            PathBuf::from("nvcc")
+        }
+    });
+    let library_dir = [
+        toolkit.join("lib64"),
+        toolkit.join("targets/x86_64-linux/lib"),
+    ]
+    .into_iter()
+    .find(|dir| dir.join("libcudart_static.a").is_file())
+    .expect("libcudart_static.a not found; set CUDA_HOME to the CUDA Toolkit directory");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let arch = env::var("LECHIFFRE_CUDA_ARCH").unwrap_or_else(|_| "sm_75".into());
+    let status = Command::new(&nvcc)
+        .args(["--lib", "-O3", "-std=c++14", "-Xcompiler=-fPIC"])
+        .arg(format!("-arch={arch}"))
+        .arg("src/core/cuda_rank.cu")
+        .arg("-o")
+        .arg(out.join("librsp_cuda_rank.a"))
+        .status()
+        .unwrap_or_else(|error| panic!("cannot execute {}: {error}", nvcc.display()));
+    assert!(
+        status.success(),
+        "nvcc failed to build the rs-poker CUDA ranker"
+    );
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-search=native={}", library_dir.display());
+    println!("cargo:rustc-link-lib=static=rsp_cuda_rank");
+    println!("cargo:rustc-link-lib=static=cudart_static");
+    for lib in ["stdc++", "pthread", "dl", "rt"] {
+        println!("cargo:rustc-link-lib=dylib={lib}");
+    }
 }
 
 /// Emit `pub(crate) static NAME: [u16; N] = [ ... ];`, 32 values per line.

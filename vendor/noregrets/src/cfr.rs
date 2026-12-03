@@ -360,6 +360,10 @@ impl Trainer {
             let lo = c * BATCH;
             let hi = ((c + 1) * BATCH).min(iterations);
             for i in lo..hi {
+                #[cfg(feature = "cuda")]
+                if self.abs.cuda_training_error().is_some() {
+                    return;
+                }
                 let t = start + i + 1;
                 let mut rng =
                     SmallRng::seed_from_u64(t.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ self.cfg.seed);
@@ -388,6 +392,10 @@ impl Trainer {
             }
         });
         // Make the final count exact even for the skipped terminal deals.
+        #[cfg(feature = "cuda")]
+        if self.abs.cuda_training_error().is_some() {
+            return;
+        }
         self.iters_done.store(start + iterations, Ordering::Relaxed);
         progress(iterations);
     }
