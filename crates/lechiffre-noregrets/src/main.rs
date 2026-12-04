@@ -1,6 +1,28 @@
-use clap::{Parser, Subcommand};
-use lechiffre_noregrets::{rs_agent::AgentReference, rs_arena, table_arena::PreparedTable};
-use std::{fs, num::NonZeroUsize, path::PathBuf};
+use clap::{Parser, Subcommand, ValueEnum};
+use lechiffre_noregrets::{
+    rs_agent::AgentReference,
+    rs_arena,
+    table_arena::PreparedTable,
+    training::{self, TrainRequest},
+};
+use std::{
+    fs,
+    num::{NonZeroU64, NonZeroUsize},
+    path::PathBuf,
+};
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CardStreets {
+    Flop,
+    Turn,
+    Both,
+}
+
+fn thread_count(threads: Option<NonZeroUsize>) -> usize {
+    threads
+        .map(NonZeroUsize::get)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, NonZeroUsize::get))
+}
 
 #[derive(Parser)]
 #[command(about = "NoRegrets : Agent rs_poker, matchs contre agents existants")]
@@ -13,18 +35,41 @@ struct Cli {
 enum Command {
     /// Entrainer un NoRegrets compatible Agent rs_poker, 2 a 6 joueurs.
     TrainAgent {
+        /// Total vise, parcours du checkpoint compris.
         #[arg(long, default_value_t = 10000)]
         iterations: u64,
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        #[arg(long, default_value_t = 20)]
-        stack: u32,
-        #[arg(long, default_value_t = 6)]
-        players: usize,
+        /// Graine : 42 par defaut, ou celle du checkpoint.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Jetons : 20 par defaut, ou ceux du checkpoint.
+        #[arg(long)]
+        stack: Option<u32>,
+        /// Joueurs : 6 par defaut, ou ceux du checkpoint.
+        #[arg(long)]
+        players: Option<usize>,
         /// Threads d'entrainement ; par defaut, parallelisme disponible.
         #[arg(long)]
         threads: Option<NonZeroUsize>,
+        /// Reprendre les regrets et sommes de strategies sauvegardes.
+        #[arg(long)]
+        resume: Option<PathBuf>,
+        #[arg(long)]
+        checkpoint_dir: Option<PathBuf>,
+        /// Parcours entre checkpoints ; 100000 avec --checkpoint-dir/--resume.
+        #[arg(long)]
+        checkpoint_every: Option<NonZeroU64>,
+        #[arg(long)]
+        bucket_table: Option<PathBuf>,
         #[arg(long, default_value = "runs/noregrets")]
+        out: PathBuf,
+    },
+    /// Precalcul reutilisable des categories de cartes flop/turn.
+    PrecomputeCards {
+        #[arg(long, value_enum, default_value = "both")]
+        streets: CardStreets,
+        #[arg(long)]
+        threads: Option<NonZeroUsize>,
+        #[arg(long)]
         out: PathBuf,
     },
     /// Choisir chaque siege d'une table de 2 a 6 joueurs.
@@ -76,21 +121,43 @@ async fn run() -> Result<(), String> {
             stack,
             players,
             threads,
+            resume,
+            checkpoint_dir,
+            checkpoint_every,
+            bucket_table,
             out,
         } => {
-            let threads = threads.map(NonZeroUsize::get).unwrap_or_else(|| {
-                std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
-            });
-            eprintln!("Entrainement NoRegrets : {threads} thread(s), {iterations} parcours.");
-            let r = AgentReference::train_for_players_with_threads(
-                iterations, seed, stack, players, threads,
-            )?;
-            r.save(&out)?;
+            let r = training::train_to_directory(TrainRequest {
+                iterations,
+                seed,
+                stack,
+                players,
+                threads: thread_count(threads),
+                resume,
+                checkpoint_dir,
+                checkpoint_every: checkpoint_every.map(NonZeroU64::get),
+                bucket_table,
+                out: out.clone(),
+            })?;
             println!(
-                "NoRegrets Agent sauvegarde : {} ; {players} joueurs, {} BB, relances libres",
+                "NoRegrets Agent sauvegarde : {} ; {} joueurs, {} BB, relances libres",
                 out.display(),
-                stack as f64 / 2.0
+                r.num_players,
+                r.stack as f64 / 2.0
             );
+        }
+        Command::PrecomputeCards {
+            streets,
+            threads,
+            out,
+        } => {
+            let streets: &[usize] = match streets {
+                CardStreets::Flop => &[3],
+                CardStreets::Turn => &[4],
+                CardStreets::Both => &[3, 4],
+            };
+            let count = training::precompute_cards(&out, streets, thread_count(threads))?;
+            println!("Categories sauvegardees : {count} dans {}", out.display());
         }
         Command::Table {
             players,

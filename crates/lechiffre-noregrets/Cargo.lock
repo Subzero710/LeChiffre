@@ -993,6 +993,7 @@ name = "lechiffre-noregrets"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bincode",
  "clap",
  "crossterm 0.28.1",
  "pluribus",

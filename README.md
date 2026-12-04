@@ -98,10 +98,26 @@ NoRegrets entraîne un blueprint hors ligne avec `rs-poker`, puis l'utilise en p
 **Entraîner un modèle à 6 joueurs et 100 BB :**
 
 ```sh
-cargo run --release --locked --manifest-path crates/lechiffre-noregrets/Cargo.toml -- train-agent --players 6 --stack 200 --iterations 1000000 --threads 4 --seed 42 --out runs/noregrets
+cargo run --release --locked --manifest-path crates/lechiffre-noregrets/Cargo.toml -- train-agent --players 6 --stack 200 --iterations 1000000 --threads 4 --seed 42 --checkpoint-every 100000 --out runs/noregrets
 ```
 
 Sans `--threads`, le lanceur utilise le parallélisme disponible. Avec plusieurs threads, une même graine ne garantit pas un blueprint identique. Le pruning natif est autorisé après 200 000 parcours.
+
+**Reprendre depuis le dernier checkpoint :**
+
+```sh
+cargo run --release --locked --manifest-path crates/lechiffre-noregrets/Cargo.toml -- train-agent --resume runs/noregrets/checkpoints --iterations 2000000 --threads 4 --out runs/noregrets
+```
+
+`--iterations` désigne le total visé, parcours précédents compris. Joueurs, stack et graine sont repris du checkpoint. Les deux derniers checkpoints complets sont conservés ; sans option de checkpoint, l'entraînement fonctionne comme avant. Un ancien blueprint seul ne permet pas de reprendre l'apprentissage.
+
+**Précalcul optionnel des catégories de cartes, réutilisable entre entraînements :**
+
+```sh
+cargo run --release --locked --manifest-path crates/lechiffre-noregrets/Cargo.toml -- precompute-cards --streets both --threads 4 --out runs/card-buckets.bin
+```
+
+Ajouter ensuite `--bucket-table runs/card-buckets.bin` à `train-agent`. Le précalcul peut être long ; `--streets flop` permet de commencer par le flop seul. Les catégories absentes restent calculées à la demande. L'export final écrit directement le blueprint et son empreinte sans créer une seconde table complète en mémoire. Les anciens modèles v3 restent utilisables en partie.
 
 **Jouer une table de 6 joueurs :**
 

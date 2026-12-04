@@ -2,7 +2,7 @@
 use crate::{bridge::card_to_noregrets, reference::UPSTREAM_COMMIT};
 use async_trait::async_trait;
 use noregrets::{
-    abstraction::{AbsConfig, Abstraction, MenuShape},
+    abstraction::{Abstraction, MenuShape},
     bot::Policy,
     cfr::{Blueprint, TrainConfig, Trainer},
     engine::{HandConfig, PlayerAction},
@@ -23,7 +23,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub const FORMAT: &str = "noregrets-rs-poker-v3";
+pub const FORMAT: &str = "noregrets-rs-poker-v4";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentMetadata {
@@ -35,6 +35,8 @@ pub struct AgentMetadata {
     pub seed: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub training_threads: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket_sampling: Option<String>,
     #[serde(default = "heads_up")]
     pub num_players: usize,
     pub stack: u32,
@@ -96,11 +98,9 @@ impl AgentReference {
             .map_err(|e| e.to_string())?;
         let training_threads = pool.current_num_threads();
         pool.install(|| {
-            let abs = Arc::new(Abstraction::new(AbsConfig {
-                cache_cap: 200_000,
-                equity_rollouts: 64,
-                ..AbsConfig::default()
-            }));
+            let abs = Arc::new(
+                Abstraction::new(crate::training::abstraction_config()).with_canonical_sampling(),
+            );
             let cfg = TrainConfig {
                 hand: HandConfig {
                     num_players,
@@ -115,7 +115,7 @@ impl AgentReference {
             trainer.run(iterations, &|done| {
                 eprintln!("NoRegrets Agent : {done}/{iterations}")
             });
-            let bp = trainer.to_blueprint();
+            let bp = trainer.into_blueprint();
             Ok(Self {
                 policy: Policy::new(bp, abs),
                 metadata: AgentMetadata {
@@ -125,6 +125,7 @@ impl AgentReference {
                     iterations,
                     seed,
                     training_threads: Some(training_threads),
+                    bucket_sampling: Some(crate::training::BUCKET_SAMPLING.into()),
                     num_players,
                     stack,
                     small_blind: 1,
@@ -134,84 +135,10 @@ impl AgentReference {
             })
         })
     }
-    /// Publish a completed training to the same path, preserving unrelated files.
-    /// Back up both current model files and roll back on publication failure.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        fs::create_dir_all(path).map_err(|e| e.to_string())?;
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
-            .as_nanos();
-        let staging = path.join(format!(".replace-{}-{nonce}", std::process::id()));
-        fs::create_dir(&staging).map_err(|e| e.to_string())?;
-        let names = ["blueprint.bin", "agent-reference.json"];
-        let backups: Vec<PathBuf> = names
-            .iter()
-            .map(|name| staging.join(format!("{name}.previous")))
-            .collect();
-        let mut old = [false; 2];
-        let mut published = [false; 2];
-        let result = (|| -> Result<(), String> {
-            self.policy
-                .blueprint
-                .save(staging.join(names[0]).to_str().ok_or("invalid path")?)
-                .map_err(|e| e.to_string())?;
-            let mut metadata = self.metadata.clone();
-            metadata.blueprint_sha256 = format!(
-                "{:x}",
-                Sha256::digest(fs::read(staging.join(names[0])).map_err(|e| e.to_string())?)
-            );
-            fs::write(
-                staging.join(names[1]),
-                serde_json::to_vec_pretty(&metadata).map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| e.to_string())?;
-            for name in names {
-                fs::OpenOptions::new()
-                    .write(true)
-                    .open(staging.join(name))
-                    .and_then(|f| f.sync_all())
-                    .map_err(|e| e.to_string())?;
-            }
-            for i in 0..2 {
-                if path.join(names[i]).exists() {
-                    if !path.join(names[i]).is_file() {
-                        return Err(format!("{} is not a regular model file", names[i]));
-                    }
-                    fs::rename(path.join(names[i]), &backups[i]).map_err(|e| e.to_string())?;
-                    old[i] = true;
-                }
-            }
-            for i in 0..2 {
-                fs::rename(staging.join(names[i]), path.join(names[i]))
-                    .map_err(|e| e.to_string())?;
-                published[i] = true;
-            }
-            Ok(())
-        })();
-        if let Err(e) = result {
-            let mut errors = Vec::new();
-            for i in 0..2 {
-                if published[i] {
-                    if let Err(e) = fs::remove_file(path.join(names[i])) {
-                        errors.push(e.to_string());
-                    }
-                }
-                if old[i] {
-                    if let Err(e) = fs::rename(&backups[i], path.join(names[i])) {
-                        errors.push(e.to_string());
-                    }
-                }
-            }
-            if errors.is_empty() {
-                let _ = fs::remove_dir_all(&staging);
-            }
-            return Err(format!(
-                "model replacement failed: {e}; rollback errors: {errors:?}; staging: {}",
-                staging.display()
-            ));
-        }
-        fs::remove_dir_all(staging).map_err(|e| e.to_string())
+        save_model_with(path, &self.metadata, |w| {
+            self.policy.blueprint.write_into(w)
+        })
     }
     pub fn load(path: &Path) -> Result<Self, String> {
         let m: AgentMetadata =
@@ -222,17 +149,20 @@ impl AgentReference {
                 )
             })?)
             .map_err(|e| e.to_string())?;
-        if m.format != FORMAT || m.engine != "rs_poker" {
+        let legacy = m.format == "noregrets-rs-poker-v3" && m.bucket_sampling.is_none();
+        if (m.format != FORMAT && !legacy)
+            || m.engine != "rs_poker"
+            || (m.format == FORMAT
+                && m.bucket_sampling.as_deref() != Some(crate::training::BUCKET_SAMPLING))
+        {
             return Err("ancien modele NoRegrets : reentrainer avec rs-poker (train-agent)".into());
         }
-        let bytes = fs::read(path.join("blueprint.bin")).map_err(|e| e.to_string())?;
-        if format!("{:x}", Sha256::digest(bytes)) != m.blueprint_sha256 {
+        if hash_file(&path.join("blueprint.bin"))? != m.blueprint_sha256 {
             return Err("blueprint SHA-256 mismatch".into());
         }
         let bp = Blueprint::load(path.join("blueprint.bin").to_str().ok_or("invalid path")?)
             .map_err(|e| e.to_string())?;
-        if m.format != FORMAT
-            || !(2..=6).contains(&m.num_players)
+        if !(2..=6).contains(&m.num_players)
             || m.source != UPSTREAM_COMMIT
             || bp.num_players != m.num_players
             || m.stack <= 2
@@ -248,15 +178,139 @@ impl AgentReference {
         {
             return Err("incompatible native NoRegrets reference".into());
         }
-        let abs = Arc::new(Abstraction::with_centroids(
-            bp.abs_cfg.clone(),
-            bp.centroids.clone(),
-        ));
+        let mut abs = Abstraction::with_centroids(bp.abs_cfg.clone(), bp.centroids.clone());
+        match m.bucket_sampling.as_deref() {
+            Some(crate::training::BUCKET_SAMPLING) => abs = abs.with_canonical_sampling(),
+            None => {}
+            Some(_) => return Err("unsupported card bucket sampling".into()),
+        }
+        let abs = Arc::new(abs);
         Ok(Self {
             policy: Policy::new(bp, abs),
             metadata: m,
         })
     }
+}
+
+pub(crate) fn save_model_with(
+    path: &Path,
+    metadata: &AgentMetadata,
+    write: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>,
+) -> Result<(), String> {
+    fs::create_dir_all(path).map_err(|e| e.to_string())?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_nanos();
+    let staging = path.join(format!(".replace-{}-{nonce}", std::process::id()));
+    fs::create_dir(&staging).map_err(|e| e.to_string())?;
+    let names = ["blueprint.bin", "agent-reference.json"];
+    let backups: Vec<PathBuf> = names
+        .iter()
+        .map(|name| staging.join(format!("{name}.previous")))
+        .collect();
+    let mut old = [false; 2];
+    let mut published = [false; 2];
+    let result = (|| -> Result<(), String> {
+        let mut metadata = metadata.clone();
+        metadata.blueprint_sha256 = write_hashed(&staging.join(names[0]), write)?;
+        fs::write(
+            staging.join(names[1]),
+            serde_json::to_vec_pretty(&metadata).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        for name in names {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(staging.join(name))
+                .and_then(|f| f.sync_all())
+                .map_err(|e| e.to_string())?;
+        }
+        for i in 0..2 {
+            if path.join(names[i]).exists() {
+                if !path.join(names[i]).is_file() {
+                    return Err(format!("{} is not a regular model file", names[i]));
+                }
+                fs::rename(path.join(names[i]), &backups[i]).map_err(|e| e.to_string())?;
+                old[i] = true;
+            }
+        }
+        for i in 0..2 {
+            fs::rename(staging.join(names[i]), path.join(names[i])).map_err(|e| e.to_string())?;
+            published[i] = true;
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let mut errors = Vec::new();
+        for i in 0..2 {
+            if published[i] {
+                if let Err(e) = fs::remove_file(path.join(names[i])) {
+                    errors.push(e.to_string());
+                }
+            }
+            if old[i] {
+                if let Err(e) = fs::rename(&backups[i], path.join(names[i])) {
+                    errors.push(e.to_string());
+                }
+            }
+        }
+        if errors.is_empty() {
+            let _ = fs::remove_dir_all(&staging);
+        }
+        return Err(format!(
+            "model replacement failed: {e}; rollback errors: {errors:?}; staging: {}",
+            staging.display()
+        ));
+    }
+    fs::remove_dir_all(staging).map_err(|e| e.to_string())
+}
+
+pub(crate) fn hash_file(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hash = Sha256::new();
+    let mut buf = [0; 65536];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+pub(crate) fn write_hashed(
+    path: &Path,
+    write: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>,
+) -> Result<String, String> {
+    use std::io::{BufWriter, Write};
+    struct HashedFile {
+        file: fs::File,
+        hash: Sha256,
+    }
+    impl Write for HashedFile {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = self.file.write(buf)?;
+            self.hash.update(&buf[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.file.flush()
+        }
+    }
+    let mut hashed = HashedFile {
+        file: fs::File::create(path).map_err(|e| e.to_string())?,
+        hash: Sha256::new(),
+    };
+    {
+        let mut writer = BufWriter::with_capacity(1024 * 1024, &mut hashed);
+        write(&mut writer).map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())?;
+    }
+    hashed.file.sync_all().map_err(|e| e.to_string())?;
+    Ok(format!("{:x}", hashed.hash.finalize()))
 }
 
 #[derive(Default, Clone)]

@@ -6,3 +6,4 @@ mod rng;
 pub mod rs_agent;
 pub mod rs_arena;
 pub mod table_arena;
+pub mod training;

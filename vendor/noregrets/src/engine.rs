@@ -36,7 +36,7 @@ pub enum PlayerAction {
     CheckCall,
     RaiseTo(u32),
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HandConfig {
     pub num_players: usize,
     pub stack: u32,

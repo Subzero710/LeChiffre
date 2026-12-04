@@ -354,6 +354,8 @@ pub struct Abstraction {
     /// expensive Monte Carlo work runs once per isomorphism class (up to
     /// 24 suit relabelings share one entry).
     canon: DashMap<u64, u16, ahash::RandomState>,
+    precomputed: Vec<(u64, u16)>,
+    canonical_sampling: bool,
     /// Exact river buckets, one table per suit-canonical BOARD covering
     /// every hole combo at once (O(N) sweep, ~1326 evals per board). The
     /// canonical river-board space is ~134k entries, so this converges to
@@ -377,9 +379,38 @@ impl Abstraction {
             centroids,
             cache: DashMap::with_hasher(ahash::RandomState::new()),
             canon: DashMap::with_hasher(ahash::RandomState::new()),
+            precomputed: Vec::new(),
+            canonical_sampling: false,
             river_boards: DashMap::with_hasher(ahash::RandomState::new()),
             strat: None,
         }
+    }
+
+    pub fn with_canonical_sampling(mut self) -> Self {
+        self.canonical_sampling = true;
+        self
+    }
+
+    pub fn with_bucket_table(mut self, mut table: BucketTable) -> std::io::Result<Self> {
+        if !self.canonical_sampling
+            || !table.matches(&self.cfg)
+            || table.centroids != self.centroids
+        {
+            return Err(std::io::Error::other(
+                "incompatible precomputed card categories",
+            ));
+        }
+        table.entries.sort_unstable_by_key(|e| e.0);
+        if table
+            .entries
+            .iter()
+            .any(|&(k, b)| b >= self.cfg.postflop_buckets || !valid_canonical_key(k))
+            || table.entries.windows(2).any(|p| p[0].0 == p[1].0)
+        {
+            return Err(std::io::Error::other("invalid precomputed card categories"));
+        }
+        self.precomputed = table.entries;
+        Ok(self)
     }
 
     /// Precompute the flop and turn bucket of every suit-canonical (hole,
@@ -618,6 +649,13 @@ impl Abstraction {
         }
         // Miss: fold suit-isomorphic variants onto one canonical entry.
         let ckey = canonical_cards_key(hole, board);
+        if let Ok(i) = self.precomputed.binary_search_by_key(&ckey, |e| e.0) {
+            let b = self.precomputed[i].1;
+            if self.cache.len() < self.cfg.cache_cap {
+                self.cache.insert(key, b);
+            }
+            return b;
+        }
         if let Some(b) = self.canon.get(&ckey) {
             let b = *b;
             if self.cache.len() < self.cfg.cache_cap {
@@ -638,6 +676,12 @@ impl Abstraction {
         // deterministic regardless of thread timing or cache state.
         let _ = rng;
         let mut krng = SmallRng::seed_from_u64(ckey ^ 0xD1CE_5EED_0BAD_F00D);
+        let canonical = unpack_canonical_key(ckey);
+        let (hole, board) = if self.canonical_sampling {
+            (canonical.0, &canonical.1[..board.len()])
+        } else {
+            (hole, board)
+        };
         let b = match street_cents {
             Some(cents) if cents.first().map(|v| v.len()) == Some(COMBINED_DIM) => {
                 let f = combined_features(
@@ -834,6 +878,37 @@ fn identity_key(hole: [Card; 2], board: &[Card]) -> u64 {
     key
 }
 
+fn unpack_canonical_key(mut key: u64) -> ([Card; 2], [Card; 5]) {
+    let len = if key >> 36 == 4 { 4 } else { 3 };
+    let mut board = [0; 5];
+    for c in board[..len].iter_mut().rev() {
+        *c = (key & 63) as u8;
+        key >>= 6;
+    }
+    let hi = (key & 63) as u8;
+    let lo = ((key >> 6) & 63) as u8;
+    ([lo, hi], board)
+}
+
+fn valid_canonical_key(key: u64) -> bool {
+    let len = if key >> 36 == 4 {
+        4
+    } else if key >> 30 == 3 {
+        3
+    } else {
+        return false;
+    };
+    let (hole, board) = unpack_canonical_key(key);
+    let mut seen = 0u64;
+    for &c in hole.iter().chain(&board[..len]) {
+        if c >= 52 || seen & (1u64 << c) != 0 {
+            return false;
+        }
+        seen |= 1u64 << c;
+    }
+    canonical_cards_key(hole, &board[..len]) == key
+}
+
 /// On-disk bucket table: the abstraction it was built for, its centroids,
 /// and every canonical flop/turn bucket.
 #[derive(Serialize, Deserialize)]
@@ -844,6 +919,44 @@ pub struct BucketTable {
 }
 
 impl BucketTable {
+    pub fn build_raw(
+        cfg: AbsConfig,
+        streets: &[usize],
+        progress: &(dyn Fn(usize, usize) + Sync),
+    ) -> Self {
+        let mut compute_cfg = cfg.clone();
+        compute_cfg.cache_cap = 0;
+        let abs = Abstraction::new(compute_cfg).with_canonical_sampling();
+        let holes: Vec<_> = crate::search::all_combos()
+            .into_iter()
+            .filter(|&h| identity_key(h, &[]) == canonical_cards_key(h, &[]))
+            .collect();
+        let mut entries = Vec::new();
+        for &len in streets {
+            assert!(len == 3 || len == 4);
+            let done = std::sync::atomic::AtomicUsize::new(0);
+            let mut street_entries: Vec<_> = holes
+                .par_iter()
+                .flat_map_iter(|&hole| {
+                    let rest: Vec<_> = (0..52u8).filter(|c| !hole.contains(c)).collect();
+                    build_card_entries(&abs, hole, &rest, len, &|_| {
+                        let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        if n.is_multiple_of(10_000) {
+                            progress(len, n);
+                        }
+                    })
+                })
+                .collect();
+            progress(len, done.load(std::sync::atomic::Ordering::Relaxed));
+            entries.append(&mut street_entries);
+        }
+        entries.sort_unstable_by_key(|e| e.0);
+        Self {
+            cfg,
+            centroids: None,
+            entries,
+        }
+    }
     pub fn save(&self, path: &str) -> std::io::Result<()> {
         let f = std::io::BufWriter::new(std::fs::File::create(path)?);
         bincode::serialize_into(f, self).map_err(std::io::Error::other)
@@ -860,6 +973,107 @@ impl BucketTable {
             && self.cfg.equity_rollouts == cfg.equity_rollouts
             && self.cfg.dist_runouts == cfg.dist_runouts
             && self.cfg.runout_rollouts == cfg.runout_rollouts
+    }
+}
+
+fn build_card_entries(
+    abs: &Abstraction,
+    hole: [Card; 2],
+    rest: &[Card],
+    len: usize,
+    progress: &dyn Fn(usize),
+) -> Vec<(u64, u16)> {
+    let mut entries = Vec::new();
+    let mut idx = [0, 1, 2, 3];
+    let mut rng = SmallRng::seed_from_u64(0);
+    loop {
+        let mut board = [0; 4];
+        for i in 0..len {
+            board[i] = rest[idx[i]];
+        }
+        let board = &board[..len];
+        let key = identity_key(hole, board);
+        if key == canonical_cards_key(hole, board) {
+            entries.push((key, abs.bucket(hole, board, &mut rng)));
+            progress(entries.len());
+        }
+        let mut k = len;
+        loop {
+            if k == 0 {
+                return entries;
+            }
+            k -= 1;
+            if idx[k] < rest.len() - (len - k) {
+                idx[k] += 1;
+                for j in k + 1..len {
+                    idx[j] = idx[j - 1] + 1;
+                }
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod precomputed_tests {
+    use super::*;
+
+    #[test]
+    fn generated_entries_and_lazy_categories_match_across_suits_and_restarts() {
+        let cfg = AbsConfig {
+            cache_cap: 0,
+            equity_rollouts: 8,
+            ..AbsConfig::default()
+        };
+        let lazy = Abstraction::new(cfg.clone()).with_canonical_sampling();
+        for len in [3, 4] {
+            let entries = build_card_entries(&lazy, [0, 1], &[4, 5, 6, 8, 9, 12, 16], len, &|_| {});
+            assert!(!entries.is_empty());
+            let fresh = Abstraction::new(cfg.clone()).with_canonical_sampling();
+            let cached = Abstraction::new(cfg.clone())
+                .with_canonical_sampling()
+                .with_bucket_table(BucketTable {
+                    cfg: cfg.clone(),
+                    centroids: None,
+                    entries: entries.clone(),
+                })
+                .unwrap();
+            let mut rng = SmallRng::seed_from_u64(42);
+            let mut untouched = rng.clone();
+            for &(key, bucket) in &entries {
+                let (hole, board) = unpack_canonical_key(key);
+                assert!(valid_canonical_key(key));
+                for perm in SUIT_PERMS {
+                    let map = |c: Card| (c & !3) | perm[(c & 3) as usize];
+                    let h = hole.map(map);
+                    let b: Vec<_> = board[..len].iter().copied().map(map).collect();
+                    assert_eq!(fresh.bucket(h, &b, &mut rng), bucket);
+                    assert_eq!(cached.bucket(h, &b, &mut rng), bucket);
+                }
+            }
+            use rand::Rng;
+            assert_eq!(rng.random::<u64>(), untouched.random::<u64>());
+        }
+    }
+
+    #[test]
+    fn incompatible_or_duplicate_tables_are_rejected() {
+        let cfg = AbsConfig::default();
+        let table = |entries| BucketTable {
+            cfg: cfg.clone(),
+            centroids: None,
+            entries,
+        };
+        let key = canonical_cards_key([0, 1], &[4, 8, 12]);
+        let abs = || Abstraction::new(cfg.clone()).with_canonical_sampling();
+        assert!(abs()
+            .with_bucket_table(table(vec![(key, 0), (key, 1)]))
+            .is_err());
+        assert!(abs().with_bucket_table(table(vec![(key, 12)])).is_err());
+        assert!(abs().with_bucket_table(table(vec![(0, 1)])).is_err());
+        let mut wrong = table(vec![(key, 0)]);
+        wrong.cfg.equity_rollouts += 1;
+        assert!(abs().with_bucket_table(wrong).is_err());
     }
 }
 

@@ -16,8 +16,13 @@ use rand::rngs::SmallRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
+use serde::{
+    de::{SeqAccess, Visitor},
+    ser::{SerializeMap, SerializeSeq, SerializeStruct},
+    Deserialize, Deserializer, Serialize, Serializer,
+};
 use std::collections::HashMap;
+use std::io::{BufWriter, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -29,7 +34,7 @@ pub struct Node {
     pub strat: Vec<f64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrainConfig {
     pub hand: HandConfig,
     /// Regret below which an action may be skipped (chips, linearly weighted).
@@ -826,21 +831,84 @@ impl Trainer {
         }
     }
 
-    /// Full checkpoint (regrets + strategy sums) for resuming training.
-    pub fn save_checkpoint(&self, path: &str) -> std::io::Result<()> {
-        let snapshot: Vec<(Vec<u8>, Node)> = self
-            .nodes
-            .iter()
-            .map(|e| (e.key().to_vec(), e.value().clone()))
-            .collect();
-        let ckpt = Checkpoint {
-            iterations: self.iterations(),
+    pub fn into_blueprint(self) -> Blueprint {
+        let iterations = self.iterations();
+        let mut strategies =
+            StrategyMap::with_capacity_and_hasher(self.nodes.len(), Default::default());
+        for (key, node) in self.nodes {
+            if let Some(s) = normalize(&node.strat) {
+                strategies.insert(key.into_vec(), s.into_iter().map(|p| p as f32).collect());
+            }
+        }
+        Blueprint {
+            strategies,
+            iterations,
+            num_players: self.cfg.hand.num_players,
             abs_cfg: self.abs.cfg.clone(),
             centroids: self.abs.centroids.clone(),
-            nodes: snapshot,
+        }
+    }
+
+    /// Same blueprint wire format, with only one normalized node in memory.
+    pub fn write_blueprint<W: Write>(&self, writer: W) -> std::io::Result<()> {
+        struct Export<'a>(&'a Trainer);
+        struct Strategies<'a>(&'a Trainer);
+        impl Serialize for Strategies<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let count = self
+                    .0
+                    .nodes
+                    .iter()
+                    .filter(|e| e.value().strat.iter().sum::<f64>() > 0.0)
+                    .count();
+                let mut map = serializer.serialize_map(Some(count))?;
+                for e in self.0.nodes.iter() {
+                    if let Some(s) = normalize(&e.value().strat) {
+                        let s: Vec<f32> = s.into_iter().map(|p| p as f32).collect();
+                        map.serialize_entry(e.key().as_ref(), &s)?;
+                    }
+                }
+                map.end()
+            }
+        }
+        impl Serialize for Export<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let t = self.0;
+                let mut s = serializer.serialize_struct("Blueprint", 5)?;
+                s.serialize_field("strategies", &Strategies(t))?;
+                s.serialize_field("iterations", &t.iterations())?;
+                s.serialize_field("num_players", &t.cfg.hand.num_players)?;
+                s.serialize_field("abs_cfg", &t.abs.cfg)?;
+                s.serialize_field("centroids", &t.abs.centroids)?;
+                s.end()
+            }
+        }
+        bincode::serialize_into(writer, &Export(self)).map_err(std::io::Error::other)
+    }
+
+    /// Full checkpoint (regrets + strategy sums) for resuming training.
+    pub fn save_checkpoint(&self, path: &str) -> std::io::Result<()> {
+        let mut f = BufWriter::with_capacity(1024 * 1024, std::fs::File::create(path)?);
+        self.write_checkpoint(&mut f)?;
+        f.flush()?;
+        f.get_ref().sync_all()
+    }
+
+    pub fn write_checkpoint<W: Write>(&self, writer: W) -> std::io::Result<()> {
+        #[derive(Serialize)]
+        struct Snapshot<'a> {
+            iterations: u64,
+            abs_cfg: &'a AbsConfig,
+            centroids: &'a Option<Centroids>,
+            nodes: NodeRefs<'a>,
+        }
+        let ckpt = Snapshot {
+            iterations: self.iterations(),
+            abs_cfg: &self.abs.cfg,
+            centroids: &self.abs.centroids,
+            nodes: NodeRefs(&self.nodes),
         };
-        let f = std::io::BufWriter::new(std::fs::File::create(path)?);
-        bincode::serialize_into(f, &ckpt).map_err(std::io::Error::other)
+        bincode::serialize_into(writer, &ckpt).map_err(std::io::Error::other)
     }
 
     /// Resume from a checkpoint. The card abstraction (config + k-means
@@ -849,10 +917,8 @@ impl Trainer {
         let f = std::io::BufReader::new(std::fs::File::open(path)?);
         let ckpt: Checkpoint = bincode::deserialize_from(f).map_err(std::io::Error::other)?;
         let abs = Abstraction::with_centroids(ckpt.abs_cfg, ckpt.centroids);
-        let t = Trainer::new(Arc::new(abs), cfg);
-        for (k, n) in ckpt.nodes {
-            t.nodes.insert(k.into_boxed_slice(), n);
-        }
+        let mut t = Trainer::new(Arc::new(abs), cfg);
+        t.nodes = ckpt.nodes.0;
         t.iters_done.store(ckpt.iterations, Ordering::Relaxed);
         Ok(t)
     }
@@ -882,7 +948,52 @@ struct Checkpoint {
     iterations: u64,
     abs_cfg: AbsConfig,
     centroids: Option<Centroids>,
-    nodes: Vec<(Vec<u8>, Node)>,
+    nodes: CheckpointNodes,
+}
+
+type NodeMap = DashMap<InfoKey, Node, ahash::RandomState>;
+struct NodeRefs<'a>(&'a NodeMap);
+impl Serialize for NodeRefs<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for e in self.0.iter() {
+            seq.serialize_element(&(e.key().as_ref(), e.value()))?;
+        }
+        seq.end()
+    }
+}
+struct CheckpointNodes(NodeMap);
+impl Serialize for CheckpointNodes {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        NodeRefs(&self.0).serialize(serializer)
+    }
+}
+impl<'de> Deserialize<'de> for CheckpointNodes {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct NodesVisitor;
+        impl<'de> Visitor<'de> for NodesVisitor {
+            type Value = CheckpointNodes;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("checkpoint nodes")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let nodes = NodeMap::with_hasher(Default::default());
+                while let Some((k, n)) = seq.next_element::<(InfoKey, Node)>()? {
+                    if k.len() < 2
+                        || n.regret.is_empty()
+                        || n.regret.len() != n.strat.len()
+                        || n.regret.iter().any(|r| !r.is_finite())
+                        || n.strat.iter().any(|s| !s.is_finite() || *s < 0.0)
+                        || nodes.insert(k, n).is_some()
+                    {
+                        return Err(serde::de::Error::custom("invalid checkpoint node"));
+                    }
+                }
+                Ok(CheckpointNodes(nodes))
+            }
+        }
+        deserializer.deserialize_seq(NodesVisitor)
+    }
 }
 
 fn leaf_key(bucket: u16, hist: &[u8]) -> InfoKey {
@@ -944,6 +1055,85 @@ pub fn sample_index(probs: &[f64], rng: &mut SmallRng) -> usize {
 /// entries) is hasher-independent, so existing .bin files stay compatible.
 pub type StrategyMap = HashMap<Vec<u8>, Vec<f32>, ahash::RandomState>;
 
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+
+    #[test]
+    fn streamed_and_consuming_exports_match_the_original_blueprint() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let trainer = Trainer::new(
+            Arc::new(
+                Abstraction::new(AbsConfig {
+                    equity_rollouts: 8,
+                    cache_cap: 1000,
+                    ..AbsConfig::default()
+                })
+                .with_canonical_sampling(),
+            ),
+            TrainConfig {
+                hand: HandConfig {
+                    num_players: 3,
+                    stack: 20,
+                    sb: 1,
+                    bb: 2,
+                },
+                seed: 42,
+                ..TrainConfig::default()
+            },
+        );
+        pool.install(|| trainer.run(257, &|_| {}));
+        let original = trainer.to_blueprint();
+        let mut bytes = Vec::new();
+        trainer.write_blueprint(&mut bytes).unwrap();
+        let streamed: Blueprint = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(streamed.strategies, original.strategies);
+        assert_eq!(streamed.iterations, original.iterations);
+        assert_eq!(streamed.num_players, original.num_players);
+        assert_eq!(streamed.centroids, original.centroids);
+        assert_eq!(trainer.into_blueprint().strategies, original.strategies);
+    }
+
+    #[test]
+    fn checkpoint_stream_is_compatible_with_the_original_vector_layout() {
+        #[derive(Serialize, Deserialize)]
+        struct VectorCheckpoint {
+            iterations: u64,
+            abs_cfg: AbsConfig,
+            centroids: Option<Centroids>,
+            nodes: Vec<(Vec<u8>, Node)>,
+        }
+        let nodes = NodeMap::with_hasher(Default::default());
+        nodes.insert(
+            vec![0, 0, 1].into_boxed_slice(),
+            Node {
+                regret: vec![-3.0, 5.0],
+                strat: vec![1.0, 2.0],
+            },
+        );
+        let streamed = Checkpoint {
+            iterations: 3,
+            abs_cfg: AbsConfig::default(),
+            centroids: None,
+            nodes: CheckpointNodes(nodes),
+        };
+        let bytes = bincode::serialize(&streamed).unwrap();
+        let legacy: VectorCheckpoint = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(legacy.nodes.len(), 1);
+        assert_eq!(legacy.nodes[0].1.regret, [-3.0, 5.0]);
+        let roundtrip: Checkpoint =
+            bincode::deserialize(&bincode::serialize(&legacy).unwrap()).unwrap();
+        assert_eq!(roundtrip.iterations, 3);
+        assert_eq!(
+            roundtrip.nodes.0.get(&[0u8, 0, 1][..]).unwrap().strat,
+            [1.0, 2.0]
+        );
+    }
+}
+
 /// The trained average strategy used at the table, together with the card
 /// abstraction it was trained under (config + k-means centroids), so play
 /// and benchmarking bucket cards exactly as training did.
@@ -963,8 +1153,13 @@ impl Blueprint {
     }
 
     pub fn save(&self, path: &str) -> std::io::Result<()> {
-        let f = std::io::BufWriter::new(std::fs::File::create(path)?);
-        bincode::serialize_into(f, self).map_err(std::io::Error::other)
+        let mut f = BufWriter::with_capacity(1024 * 1024, std::fs::File::create(path)?);
+        self.write_into(&mut f)?;
+        f.flush()
+    }
+
+    pub fn write_into<W: Write>(&self, writer: W) -> std::io::Result<()> {
+        bincode::serialize_into(writer, self).map_err(std::io::Error::other)
     }
 
     pub fn load(path: &str) -> std::io::Result<Blueprint> {
