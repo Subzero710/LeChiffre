@@ -1,8 +1,8 @@
 //! cargo run --release --locked --manifest-path crates/lechiffre-noregrets/Cargo.toml --bin bench_noregrets -- --help
 
-use clap::Parser;
+use clap::{ArgAction, Parser};
 use lechiffre_noregrets::{
-    rs_agent::AgentReference,
+    rs_agent::{AgentReference, PruningConfig},
     table_arena::{PreparedTable, TableReport},
 };
 use serde::Serialize;
@@ -47,6 +47,18 @@ struct Args {
     /// Graine d'entraînement réutilisée pour chaque budget.
     #[arg(long, default_value_t = 42)]
     seed: u64,
+    /// Seuil de regret pondéré sous lequel une action peut être ignorée.
+    #[arg(long, allow_negative_numbers = true, default_value_t = PruningConfig::default().prune_threshold)]
+    prune_threshold: f64,
+    /// Probabilité de pruning de 0 à 1. Utiliser 0 pour le désactiver.
+    #[arg(long, default_value_t = PruningConfig::default().prune_prob)]
+    prune_prob: f64,
+    /// Nombre de parcours avant que le pruning soit autorisé.
+    #[arg(long, default_value_t = PruningConfig::default().prune_after)]
+    prune_after: u64,
+    /// true pour le mode Pluribus, false pour le pruning par action.
+    #[arg(long, action = ArgAction::Set, default_value_t = PruningConfig::default().pluribus_prune)]
+    pluribus_prune: bool,
     /// Ancienne option conservée pour les commandes existantes.
     #[arg(long, hide = true)]
     #[serde(skip_serializing)]
@@ -75,6 +87,13 @@ struct Evaluation {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
     let mut args = Args::parse();
+    let pruning = PruningConfig {
+        prune_threshold: args.prune_threshold,
+        prune_prob: args.prune_prob,
+        prune_after: args.prune_after,
+        pluribus_prune: args.pluribus_prune,
+    };
+    pruning.validate()?;
     if args.min_iterations == 0 || args.min_iterations > args.max_iterations || args.step == 0 {
         return Err("Il faut 1 ≤ --min-iterations ≤ --max-iterations et --step ≥ 1.".into());
     }
@@ -148,12 +167,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let trial = args.out.join(format!("iterations-{iterations}"));
         let model = trial.join("noregrets");
         let start = Instant::now();
-        let agent = AgentReference::train_for_players_with_threads(
+        let agent = AgentReference::train_for_players_with_pruning(
             iterations,
             args.seed,
             args.stack,
             args.players,
             args.threads.get(),
+            pruning,
         )?;
         agent.save(&model)?;
         let seconds = start.elapsed().as_secs_f64();

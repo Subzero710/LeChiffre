@@ -25,6 +25,39 @@ use std::{
 
 pub const FORMAT: &str = "noregrets-rs-poker-v3";
 
+#[derive(Clone, Copy, Debug)]
+pub struct PruningConfig {
+    pub prune_threshold: f64,
+    pub prune_prob: f64,
+    pub prune_after: u64,
+    pub pluribus_prune: bool,
+}
+
+impl Default for PruningConfig {
+    fn default() -> Self {
+        let config = TrainConfig::default();
+        Self {
+            prune_threshold: config.prune_threshold,
+            prune_prob: config.prune_prob,
+            prune_after: config.prune_after,
+            pluribus_prune: config.pluribus_prune,
+        }
+    }
+}
+
+impl PruningConfig {
+    pub fn validate(self) -> Result<(), &'static str> {
+        if !(0.0..=1.0).contains(&self.prune_prob) {
+            return Err("--prune-prob doit être compris entre 0 et 1.");
+        }
+        // The trainer also uses twice the threshold as its regret floor.
+        if self.prune_threshold >= 0.0 || !(2.0 * self.prune_threshold).is_finite() {
+            return Err("--prune-threshold doit être strictement négatif, avec un double fini.");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentMetadata {
     pub format: String,
@@ -79,6 +112,25 @@ impl AgentReference {
         num_players: usize,
         threads: usize,
     ) -> Result<Self, String> {
+        Self::train_for_players_with_pruning(
+            iterations,
+            seed,
+            stack,
+            num_players,
+            threads,
+            PruningConfig::default(),
+        )
+    }
+
+    pub fn train_for_players_with_pruning(
+        iterations: u64,
+        seed: u64,
+        stack: u32,
+        num_players: usize,
+        threads: usize,
+        pruning: PruningConfig,
+    ) -> Result<Self, String> {
+        pruning.validate()?;
         if iterations == 0
             || threads == 0
             || stack <= 2
@@ -109,6 +161,10 @@ impl AgentReference {
                     bb: 2,
                 },
                 seed,
+                prune_threshold: pruning.prune_threshold,
+                prune_prob: pruning.prune_prob,
+                prune_after: pruning.prune_after,
+                pluribus_prune: pruning.pluribus_prune,
                 ..TrainConfig::default()
             };
             let trainer = Trainer::new(abs.clone(), cfg);
