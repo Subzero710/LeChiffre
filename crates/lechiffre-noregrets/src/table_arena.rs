@@ -213,7 +213,7 @@ impl PreparedTable {
                     let seed = rng.next_u64();
                     match &seat.bot {
                         Bot::NoRegrets(r) => {
-                            let a = NoRegretsAgent::new(r.clone(), seed).with_name(&seat.label);
+                            let a = NoRegretsAgent::with_stats(r.clone(), seed, stats[p].take().unwrap()).with_name(&seat.label);
                             counters.push((p, a.stats()));
                             agents.push(Box::new(a));
                         }
@@ -258,14 +258,11 @@ impl PreparedTable {
                     block[p] += bb / size as f64;
                 }
                 for (p, counter) in counters {
-                    let s = counter.lock().map_err(|_| "agent statistics poisoned")?;
+                    let mut s = counter.lock().map_err(|_| "agent statistics poisoned")?;
                     if !s.errors.is_empty() {
                         return Err(s.errors.join("; "));
                     }
-                    let a = stats[p].as_mut().unwrap();
-                    a.decisions += s.decisions;
-                    a.unseen += s.unseen;
-                    a.decisions_after_off_tree_bet += s.decisions_after_off_tree_bet;
+                    stats[p] = Some(std::mem::take(&mut *s));
                 }
                 // Surface write/conversion failures instead of silently
                 // presenting a dashboard whose history cannot be opened.

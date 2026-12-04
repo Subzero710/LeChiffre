@@ -125,6 +125,8 @@ Ajouter ensuite `--bucket-table runs/card-buckets.bin` à `train-agent`. Le pré
 cargo run --release --locked --manifest-path crates/lechiffre-noregrets/Cargo.toml -- table --agents agents/noregrets.json agents/calling.json agents/calling.json agents/random.json agents/folding.json agents/equity.json --hands 6000 --seed 123 --out runs/table-noregrets
 ```
 
+Chaque table avec NoRegrets produit `noregrets-diagnostics.csv` (inconnus par tour, cause et contexte de mise hors menu) et `noregrets-examples.json` (24 exemples maximum par agent). Le diagnostic utilise le blueprint existant ; aucun réentraînement n'est nécessaire.
+
 **Comparer avec permutation des sièges :**
 
 ```sh

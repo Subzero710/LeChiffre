@@ -1,4 +1,5 @@
 //! NoRegrets as an ordinary rs_poker Agent. Only public actions are retained.
+use crate::diagnostics::{self, Diagnostics, LookupStatus, PublicActionExample, UnknownExample};
 use crate::{bridge::card_to_noregrets, reference::UPSTREAM_COMMIT};
 use async_trait::async_trait;
 use noregrets::{
@@ -350,6 +351,7 @@ pub struct AgentStats {
     pub unseen: u64,
     pub decisions_after_off_tree_bet: u64,
     pub errors: Vec<String>,
+    pub diagnostics: Diagnostics,
 }
 
 pub struct NoRegretsAgent {
@@ -364,12 +366,15 @@ pub struct NoRegretsAgent {
 
 impl NoRegretsAgent {
     pub fn new(reference: Arc<AgentReference>, seed: u64) -> Self {
+        Self::with_stats(reference, seed, AgentStats::default())
+    }
+    pub(crate) fn with_stats(reference: Arc<AgentReference>, seed: u64, stats: AgentStats) -> Self {
         Self {
             reference,
             name: "NoRegrets".into(),
             rng: SmallRng::seed_from_u64(seed),
             log: Arc::new(Mutex::new(PublicLog::default())),
-            stats: Arc::new(Mutex::new(AgentStats::default())),
+            stats: Arc::new(Mutex::new(stats)),
             last_id: None,
             choices: HashMap::new(),
         }
@@ -440,7 +445,7 @@ impl NoRegretsAgent {
         let abs = &self.reference.policy.abs;
         let mut table = Table::new(&self.reference.hand_config(), 0, deck);
         let mut off_tree = false;
-        for (index, event) in log.actions.into_iter().enumerate() {
+        for (index, event) in log.actions.iter().enumerate() {
             if table.real.is_terminal() || table.real.to_act() != seat(event.idx) {
                 return Err("public action replay diverged".into());
             }
@@ -497,12 +502,8 @@ impl NoRegretsAgent {
             table.shadow.board(),
             &mut self.rng,
         );
-        let known = self
-            .reference
-            .policy
-            .blueprint
-            .get(bucket, &table.hist)
-            .is_some_and(|s| s.len() == actions.len() && s.iter().sum::<f32>() > 0.0);
+        let stored = self.reference.policy.blueprint.get(bucket, &table.hist);
+        let lookup = diagnostics::classify(stored, actions.len());
         let chosen = actions[noregrets::cfr::sample_index(&probs, &mut self.rng)];
         let raising = matches!(
             chosen,
@@ -527,8 +528,41 @@ impl NoRegretsAgent {
         self.choices.insert(action_count, chosen);
         let mut stats = self.stats.lock().map_err(|_| "statistics lock poisoned")?;
         stats.decisions += 1;
-        stats.unseen += u64::from(!known);
+        stats.unseen += u64::from(lookup != LookupStatus::Known);
         stats.decisions_after_off_tree_bet += u64::from(off_tree);
+        let street = table.real.street() as usize;
+        stats
+            .diagnostics
+            .record(street, off_tree, lookup, || UnknownExample {
+                hand_id: format!("{id:032x}"),
+                street: ["preflop", "flop", "turn", "river"][street],
+                reason: lookup,
+                after_off_tree_bet: off_tree,
+                hero_seat: hero + 1,
+                hole_cards: gs.hands[hero]
+                    .iter()
+                    .filter(|c| !gs.board.contains(c))
+                    .map(|c| c.to_string())
+                    .collect(),
+                board: gs.board.iter().map(|c| c.to_string()).collect(),
+                bucket,
+                history_tokens: table.hist.clone(),
+                public_actions: log
+                    .actions
+                    .iter()
+                    .map(|event| PublicActionExample {
+                        seat: event.idx + 1,
+                        action: format!("{:?}", event.action),
+                        final_player_bet: event.final_player_bet,
+                    })
+                    .collect(),
+                legal_actions: actions.iter().map(|action| format!("{action:?}")).collect(),
+                stored_action_count: stored.map(Vec::len),
+                stored_probability_sum: stored.map(|s| s.iter().map(|&p| p as f64).sum()),
+                real_to_call: table.real.to_call(),
+                shadow_to_call: table.shadow.to_call(),
+                chosen_action: format!("{result:?}"),
+            });
         Ok(result)
     }
 }

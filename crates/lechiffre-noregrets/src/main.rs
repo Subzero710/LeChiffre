@@ -214,6 +214,22 @@ async fn run() -> Result<(), String> {
                         "  NoRegrets : inconnus {}/{} ; decisions apres mise hors menu {}",
                         a.unseen, a.decisions, a.decisions_after_off_tree_bet
                     );
+                    for row in &a.diagnostics.by_street {
+                        let percent = row
+                            .all
+                            .unseen_percent()
+                            .map(|p| format!("{p:.1}%"))
+                            .unwrap_or_else(|| "n/a".into());
+                        println!(
+                            "    {} : inconnus {}/{} ({percent}) ; absents {} ; menus {} ; strategies inutilisables {}",
+                            row.street,
+                            row.all.unseen,
+                            row.all.decisions,
+                            row.all.missing_key,
+                            row.all.menu_mismatch,
+                            row.all.unusable_strategy
+                        );
+                    }
                 }
             }
             if let Some(p) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -234,6 +250,7 @@ async fn run() -> Result<(), String> {
                 ));
             }
             fs::write(out.join("table.csv"), csv).map_err(|e| e.to_string())?;
+            lechiffre_noregrets::diagnostics::write_table_report(&out, &r)?;
             fs::write(
                 out.join("table.json"),
                 serde_json::to_vec_pretty(&r).map_err(|e| e.to_string())?,

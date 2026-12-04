@@ -187,6 +187,7 @@ fn save_report(report: &TableReport, out: &Path) -> Result<(), String> {
         ));
     }
     fs::write(out.join("table.csv"), csv).map_err(|e| e.to_string())?;
+    lechiffre_noregrets::diagnostics::write_table_report(out, report)?;
     fs::write(
         out.join("table.json"),
         serde_json::to_vec_pretty(report).map_err(|e| e.to_string())?,

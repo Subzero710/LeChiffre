@@ -1,6 +1,7 @@
 pub mod arena_config;
 pub mod bridge;
 pub mod comparison;
+pub mod diagnostics;
 pub mod reference;
 mod rng;
 pub mod rs_agent;

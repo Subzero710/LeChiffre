@@ -79,7 +79,7 @@ pub async fn duel(
                 .max_raises_per_round(None)
                 .build()
                 .map_err(|e| e.to_string())?;
-            let agent = NoRegretsAgent::new(reference.clone(), agent_seed);
+            let agent = NoRegretsAgent::with_stats(reference.clone(), agent_seed, std::mem::take(&mut aggregate));
             let stats = agent.stats();
             let context = AgentConfig::maybe_shared_cfr_context([&config], &gs, 2);
             let mut builder = ConfigAgentBuilder::new(config.clone())
@@ -106,16 +106,14 @@ pub async fn duel(
                 .build_with_rng(rs_poker::arena::seeded_rng(Some(deal_seed)))
                 .map_err(|e| e.to_string())?;
             sim.run().await;
-            let stats = stats.lock().map_err(|_| "agent stats poisoned")?;
+            let mut stats = stats.lock().map_err(|_| "agent stats poisoned")?;
             if !stats.errors.is_empty() {
                 return Err(format!(
                     "NoRegrets adapter failed: {}",
                     stats.errors.join("; ")
                 ));
             }
-            aggregate.decisions += stats.decisions;
-            aggregate.unseen += stats.unseen;
-            aggregate.decisions_after_off_tree_bet += stats.decisions_after_off_tree_bet;
+            aggregate = std::mem::take(&mut *stats);
             let bb = sim.game_state.player_reward(hero) as f64 / m.big_blind as f64;
             total += bb;
             gain += bb / 2.0;
