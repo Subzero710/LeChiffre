@@ -16,10 +16,12 @@ use std::{
     sync::Arc,
 };
 
+#[derive(Clone)]
 pub(crate) enum Bot {
     NoRegrets(Arc<AgentReference>),
     Existing(AgentConfig),
 }
+#[derive(Clone)]
 pub(crate) struct Seat {
     pub(crate) label: String,
     pub(crate) config: Value,

@@ -60,6 +60,9 @@ enum Command {
         checkpoint_every: Option<NonZeroU64>,
         #[arg(long)]
         bucket_table: Option<PathBuf>,
+        /// Categories apprises par learn-cards ; heritees lors d'une reprise.
+        #[arg(long)]
+        card_categories: Option<PathBuf>,
         #[arg(long, default_value = "runs/noregrets")]
         out: PathBuf,
     },
@@ -69,6 +72,43 @@ enum Command {
         streets: CardStreets,
         #[arg(long)]
         threads: Option<NonZeroUsize>,
+        #[arg(long)]
+        card_categories: Option<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Apprendre 12 categories flop/turn a partir du potentiel des mains.
+    LearnCards {
+        /// Situations echantillonnees par tour de mise.
+        #[arg(long, default_value_t = 20000)]
+        samples: usize,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long)]
+        threads: Option<NonZeroUsize>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Evaluer des blueprints existants sur les memes graines et ordres de sieges.
+    Evaluate {
+        #[arg(long, required = true, num_args = 1..)]
+        references: Vec<PathBuf>,
+        #[arg(long, required = true, num_args = 2..)]
+        agents: Vec<PathBuf>,
+        #[arg(long, num_args = 1.., value_delimiter = ',', default_value = "123,125,127,129")]
+        seeds: Vec<u64>,
+        /// Mains par graine et ordre de sieges, pour chaque modele.
+        #[arg(long, default_value_t = 600)]
+        hands: u64,
+        #[arg(long)]
+        permutations: Option<NonZeroUsize>,
+        #[arg(long, default_value_t = 42)]
+        permutation_seed: u64,
+        /// Tables independantes executees en parallele.
+        #[arg(long)]
+        threads: Option<NonZeroUsize>,
+        #[arg(long)]
+        stack: Option<u32>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -125,6 +165,7 @@ async fn run() -> Result<(), String> {
             checkpoint_dir,
             checkpoint_every,
             bucket_table,
+            card_categories,
             out,
         } => {
             let r = training::train_to_directory(TrainRequest {
@@ -137,6 +178,7 @@ async fn run() -> Result<(), String> {
                 checkpoint_dir,
                 checkpoint_every: checkpoint_every.map(NonZeroU64::get),
                 bucket_table,
+                card_categories,
                 out: out.clone(),
             })?;
             println!(
@@ -149,6 +191,7 @@ async fn run() -> Result<(), String> {
         Command::PrecomputeCards {
             streets,
             threads,
+            card_categories,
             out,
         } => {
             let streets: &[usize] = match streets {
@@ -156,8 +199,72 @@ async fn run() -> Result<(), String> {
                 CardStreets::Turn => &[4],
                 CardStreets::Both => &[3, 4],
             };
-            let count = training::precompute_cards(&out, streets, thread_count(threads))?;
+            let count = training::precompute_cards_with_categories(
+                &out,
+                streets,
+                thread_count(threads),
+                card_categories.as_deref(),
+            )?;
             println!("Categories sauvegardees : {count} dans {}", out.display());
+        }
+        Command::LearnCards {
+            samples,
+            seed,
+            threads,
+            out,
+        } => {
+            lechiffre_noregrets::card_categories::learn(
+                &out,
+                samples,
+                seed,
+                thread_count(threads),
+            )?;
+            println!("Categories apprises sauvegardees dans {}", out.display());
+        }
+        Command::Evaluate {
+            references,
+            agents,
+            seeds,
+            hands,
+            permutations,
+            permutation_seed,
+            threads,
+            stack,
+            out,
+        } => {
+            let summary = lechiffre_noregrets::evaluation::evaluate(
+                lechiffre_noregrets::evaluation::EvaluationRequest {
+                    references,
+                    agents,
+                    seeds,
+                    hands,
+                    permutations: permutations.map(NonZeroUsize::get),
+                    permutation_seed,
+                    threads: thread_count(threads),
+                    stack,
+                    out: out.clone(),
+                },
+            )?;
+            for score in &summary.scores {
+                println!(
+                    "Modele {} | {} | {:+.3} bb/100 | graines [{:+.3}, {:+.3}] | gain moyen vs modele 1 {:+.3} bb/100",
+                    score.model,
+                    summary.models[score.model - 1].reference.display(),
+                    score.bb_per_100,
+                    score.min_seed_bb_per_100,
+                    score.max_seed_bb_per_100,
+                    score.gain_vs_baseline
+                );
+            }
+            if !summary.same_training_budget {
+                println!("Budgets d'entrainement differents : details dans configuration.json.");
+            }
+            if summary.cfr_internal_rng {
+                println!(
+                    "Les agents CFR utilisent aussi leur RNG interne : une graine ne garantit pas une repetition identique."
+                );
+            }
+            println!("Resultats : {}", out.display());
         }
         Command::Table {
             players,

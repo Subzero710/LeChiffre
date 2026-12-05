@@ -1,4 +1,5 @@
 //! NoRegrets as an ordinary rs_poker Agent. Only public actions are retained.
+use crate::card_categories::{self, CategoryInfo};
 use crate::diagnostics::{self, Diagnostics, LookupStatus, PublicActionExample, UnknownExample};
 use crate::{bridge::card_to_noregrets, reference::UPSTREAM_COMMIT};
 use async_trait::async_trait;
@@ -38,6 +39,8 @@ pub struct AgentMetadata {
     pub training_threads: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bucket_sampling: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_categories: Option<CategoryInfo>,
     #[serde(default = "heads_up")]
     pub num_players: usize,
     pub stack: u32,
@@ -127,6 +130,7 @@ impl AgentReference {
                     seed,
                     training_threads: Some(training_threads),
                     bucket_sampling: Some(crate::training::BUCKET_SAMPLING.into()),
+                    card_categories: None,
                     num_players,
                     stack,
                     small_blind: 1,
@@ -178,6 +182,11 @@ impl AgentReference {
                 .any(|s| s.is_empty() || s.iter().any(|p| !p.is_finite() || *p < 0.0))
         {
             return Err("incompatible native NoRegrets reference".into());
+        }
+        if let Some(centroids) = &bp.centroids {
+            card_categories::validate_centroids(&bp.abs_cfg, centroids)?;
+        } else if m.card_categories.is_some() {
+            return Err("reference metadata requires learned card categories".into());
         }
         let mut abs = Abstraction::with_centroids(bp.abs_cfg.clone(), bp.centroids.clone());
         match m.bucket_sampling.as_deref() {

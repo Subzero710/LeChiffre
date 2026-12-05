@@ -40,6 +40,7 @@ fn request(out: &Path, iterations: u64) -> TrainRequest {
         checkpoint_every: None,
         resume: None,
         bucket_table: None,
+        card_categories: None,
         out: out.to_path_buf(),
     }
 }

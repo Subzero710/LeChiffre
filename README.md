@@ -103,6 +103,15 @@ cargo run --release --locked --manifest-path crates/lechiffre-noregrets/Cargo.to
 
 Sans `--threads`, le lanceur utilise le parallélisme disponible. Avec plusieurs threads, une même graine ne garantit pas un blueprint identique. Le pruning natif est autorisé après 200 000 parcours.
 
+**Essayer des catégories apprises selon le potentiel des mains :**
+
+```sh
+cargo run --release --locked --manifest-path crates/lechiffre-noregrets/Cargo.toml -- learn-cards --samples 20000 --seed 42 --threads 4 --out runs/card-categories.json
+cargo run --release --locked --manifest-path crates/lechiffre-noregrets/Cargo.toml -- train-agent --card-categories runs/card-categories.json --players 6 --stack 200 --iterations 1000000 --threads 4 --seed 42 --checkpoint-every 100000 --out runs/noregrets-categories
+```
+
+Toujours 12 catégories au flop et à la turn ; préflop et river inchangés. Cette option nécessite un nouvel entraînement, avec un budget identique à la référence pour comparer. Les catégories sont conservées dans le modèle et les checkpoints ; `--resume` les retrouve automatiquement. Sans cette option, les catégories habituelles restent utilisées. Le classement d'une main non mémorisée coûte davantage de calcul, sans recherche stratégique en partie.
+
 **Reprendre depuis le dernier checkpoint :**
 
 ```sh
@@ -119,6 +128,8 @@ cargo run --release --locked --manifest-path crates/lechiffre-noregrets/Cargo.to
 
 Ajouter ensuite `--bucket-table runs/card-buckets.bin` à `train-agent`. Le précalcul peut être long ; `--streets flop` permet de commencer par le flop seul. Les catégories absentes restent calculées à la demande. L'export final écrit directement le blueprint et son empreinte sans créer une seconde table complète en mémoire. Les anciens modèles v3 restent utilisables en partie.
 
+Avec les catégories apprises, ajouter aussi `--card-categories runs/card-categories.json` à `precompute-cards` et choisir un nouveau fichier de sortie. Une table précalculée doit correspondre aux catégories du modèle.
+
 **Jouer une table de 6 joueurs :**
 
 ```sh
@@ -126,6 +137,14 @@ cargo run --release --locked --manifest-path crates/lechiffre-noregrets/Cargo.to
 ```
 
 Chaque table avec NoRegrets produit `noregrets-diagnostics.csv` (inconnus par tour, cause et contexte de mise hors menu) et `noregrets-examples.json` (24 exemples maximum par agent). Le diagnostic utilise le blueprint existant ; aucun réentraînement n'est nécessaire.
+
+**Évaluer un blueprint sur plusieurs graines et ordres de sièges :**
+
+```sh
+cargo run --release --locked --manifest-path crates/lechiffre-noregrets/Cargo.toml -- evaluate --references runs/noregrets --agents agents/noregrets.json agents/equity.json agents/calling.json agents/calling.json agents/random.json agents/folding.json --seeds 123,125,127,129 --hands 1002 --permutations 6 --threads 4 --out runs/evaluation-noregrets
+```
+
+Après l'entraînement avec les catégories apprises, comparer avec `--references runs/noregrets runs/noregrets-categories` : les deux modèles doivent déjà exister, le premier sert de référence. `ranking.csv` résume les scores ; `paired.csv` donne les écarts par graine et `diagnostics-summary.csv` regroupe les inconnus. `--hands` s'applique à chaque graine et ordre, pour chaque modèle ; `--threads` règle le nombre de tables parallèles. Les minima/maxima sont ceux des graines testées, pas des intervalles de confiance.
 
 **Comparer avec permutation des sièges :**
 

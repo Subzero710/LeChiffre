@@ -924,9 +924,18 @@ impl BucketTable {
         streets: &[usize],
         progress: &(dyn Fn(usize, usize) + Sync),
     ) -> Self {
+        Self::build_with_centroids(cfg, None, streets, progress)
+    }
+
+    pub fn build_with_centroids(
+        cfg: AbsConfig,
+        centroids: Option<Centroids>,
+        streets: &[usize],
+        progress: &(dyn Fn(usize, usize) + Sync),
+    ) -> Self {
         let mut compute_cfg = cfg.clone();
         compute_cfg.cache_cap = 0;
-        let abs = Abstraction::new(compute_cfg).with_canonical_sampling();
+        let abs = Abstraction::with_centroids(compute_cfg, centroids.clone()).with_canonical_sampling();
         let holes: Vec<_> = crate::search::all_combos()
             .into_iter()
             .filter(|&h| identity_key(h, &[]) == canonical_cards_key(h, &[]))
@@ -953,7 +962,7 @@ impl BucketTable {
         entries.sort_unstable_by_key(|e| e.0);
         Self {
             cfg,
-            centroids: None,
+            centroids,
             entries,
         }
     }
@@ -1017,6 +1026,43 @@ fn build_card_entries(
 #[cfg(test)]
 mod precomputed_tests {
     use super::*;
+
+    #[test]
+    fn learned_table_entries_match_lazy_categories_across_suits() {
+        let cfg = AbsConfig {
+            postflop_buckets: 3,
+            dist_runouts: 4,
+            runout_rollouts: 4,
+            cache_cap: 0,
+            ..AbsConfig::default()
+        };
+        let centroids = Some(Centroids::train(&cfg, 24, 42));
+        let lazy = Abstraction::with_centroids(cfg.clone(), centroids.clone())
+            .with_canonical_sampling();
+        for len in [3, 4] {
+            let entries = build_card_entries(&lazy, [0, 1], &[4, 5, 6, 8, 9, 12, 16], len, &|_| {});
+            assert!(!entries.is_empty());
+            let cached = Abstraction::with_centroids(cfg.clone(), centroids.clone())
+                .with_canonical_sampling()
+                .with_bucket_table(BucketTable {
+                    cfg: cfg.clone(),
+                    centroids: centroids.clone(),
+                    entries: entries.clone(),
+                })
+                .unwrap();
+            let mut rng = SmallRng::seed_from_u64(7);
+            for (key, bucket) in entries {
+                let (hole, board) = unpack_canonical_key(key);
+                for perm in SUIT_PERMS {
+                    let map = |c: Card| (c & !3) | perm[(c & 3) as usize];
+                    let h = hole.map(map);
+                    let b: Vec<_> = board[..len].iter().copied().map(map).collect();
+                    assert_eq!(lazy.bucket(h, &b, &mut rng), bucket);
+                    assert_eq!(cached.bucket(h, &b, &mut rng), bucket);
+                }
+            }
+        }
+    }
 
     #[test]
     fn generated_entries_and_lazy_categories_match_across_suits_and_restarts() {

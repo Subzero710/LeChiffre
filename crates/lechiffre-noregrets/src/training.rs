@@ -1,4 +1,5 @@
 use crate::{
+    card_categories::{self, CategoryInfo},
     reference::UPSTREAM_COMMIT,
     rs_agent::{AgentMetadata, FORMAT, hash_file, save_model_with, write_hashed},
 };
@@ -31,6 +32,7 @@ pub struct TrainRequest {
     pub checkpoint_every: Option<u64>,
     pub resume: Option<PathBuf>,
     pub bucket_table: Option<PathBuf>,
+    pub card_categories: Option<PathBuf>,
     pub out: PathBuf,
 }
 
@@ -42,6 +44,8 @@ struct CheckpointMetadata {
     iterations: u64,
     config: TrainConfig,
     trainer_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    card_categories: Option<CategoryInfo>,
 }
 
 pub(crate) fn abstraction_config() -> AbsConfig {
@@ -237,17 +241,35 @@ fn read_checkpoint(
     .map_err(|e| e.to_string())?;
     let abs_cfg = abstraction_config();
     if trainer.iterations() != metadata.iterations
-        || trainer.abs.centroids.is_some()
+        || trainer.abs.centroids.is_some() != metadata.card_categories.is_some()
         || serde_json::to_value(&trainer.abs.cfg).map_err(|e| e.to_string())?
             != serde_json::to_value(&abs_cfg).map_err(|e| e.to_string())?
     {
         return Err("checkpoint data and metadata disagree".into());
     }
-    trainer.abs = Arc::new(Abstraction::new(abs_cfg).with_canonical_sampling());
+    if let Some(centroids) = &trainer.abs.centroids {
+        card_categories::validate_centroids(&abs_cfg, centroids)?;
+    }
+    if let Some(path) = &request.card_categories {
+        let (categories, info) = card_categories::load(path)?;
+        if trainer.abs.centroids.as_ref() != Some(&categories.centroids)
+            || metadata.card_categories.as_ref() != Some(&info)
+        {
+            return Err("--card-categories must match the resumed checkpoint; use fresh training to change categories".into());
+        }
+    }
+    trainer.abs = Arc::new(
+        Abstraction::with_centroids(abs_cfg, trainer.abs.centroids.clone())
+            .with_canonical_sampling(),
+    );
     Ok((trainer, metadata))
 }
 
-fn save_checkpoint(trainer: &Trainer, root: &Path) -> Result<(), String> {
+fn save_checkpoint(
+    trainer: &Trainer,
+    root: &Path,
+    categories: &Option<CategoryInfo>,
+) -> Result<(), String> {
     fs::create_dir_all(root)
         .map_err(|e| io_error("Creation du dossier de checkpoints", root, e))?;
     let name = format!("snapshot-{:020}-{}", trainer.iterations(), nonce()?);
@@ -264,6 +286,7 @@ fn save_checkpoint(trainer: &Trainer, root: &Path) -> Result<(), String> {
             iterations: trainer.iterations(),
             config: trainer.cfg.clone(),
             trainer_sha256,
+            card_categories: categories.clone(),
         };
         let metadata_file = dir.join("checkpoint.json");
         let mut f = fs::File::create(&metadata_file)
@@ -330,19 +353,40 @@ pub fn train_to_directory(request: TrainRequest) -> Result<AgentMetadata, String
             }
         }
     }
-    let (mut trainer, cfg) = if let Some(path) = &request.resume {
+    let (mut trainer, cfg, categories) = if let Some(path) = &request.resume {
         let (trainer, m) = read_checkpoint(path, &request)?;
-        (trainer, m.config)
+        (trainer, m.config, m.card_categories)
     } else {
         let cfg = config(
             request.seed.unwrap_or(42),
             request.stack.unwrap_or(20),
             request.players.unwrap_or(6),
         );
-        let abs = Arc::new(Abstraction::new(abstraction_config()).with_canonical_sampling());
-        (Trainer::new(abs, cfg.clone()), cfg)
+        let (centroids, categories) = if let Some(path) = &request.card_categories {
+            let (categories, info) = card_categories::load(path)?;
+            (Some(categories.centroids), Some(info))
+        } else {
+            (None, None)
+        };
+        let abs = Arc::new(
+            Abstraction::with_centroids(abstraction_config(), centroids).with_canonical_sampling(),
+        );
+        (Trainer::new(abs, cfg.clone()), cfg, categories)
     };
     validate(request.iterations, &cfg, request.threads)?;
+    let existing_metadata = request.out.join("agent-reference.json");
+    if existing_metadata.exists() {
+        let existing: AgentMetadata =
+            serde_json::from_slice(&fs::read(&existing_metadata).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        if existing.card_categories != categories
+            || (categories.is_some() && request.resume.is_none())
+        {
+            return Err("use a new --out directory for a different card abstraction or fresh learned-category training".into());
+        }
+    } else if categories.is_some() && request.out.join("blueprint.bin").exists() {
+        return Err("use a new --out directory for learned-category training".into());
+    }
     if let (Some(root), Some(resume)) = (&checkpoint_root, &request.resume) {
         if let Some(latest) = snapshots(root)?.last() {
             let source = resolve_snapshot(resume)?;
@@ -365,7 +409,7 @@ pub fn train_to_directory(request: TrainRequest) -> Result<AgentMetadata, String
     if let Some(path) = &request.bucket_table {
         let table = load_card_table(path)?;
         trainer.abs = Arc::new(
-            Abstraction::new(abstraction_config())
+            Abstraction::with_centroids(trainer.abs.cfg.clone(), trainer.abs.centroids.clone())
                 .with_canonical_sampling()
                 .with_bucket_table(table)
                 .map_err(|e| e.to_string())?,
@@ -406,7 +450,7 @@ pub fn train_to_directory(request: TrainRequest) -> Result<AgentMetadata, String
             });
             if let Some(root) = &checkpoint_root {
                 let timer = Instant::now();
-                save_checkpoint(&trainer, root)?;
+                save_checkpoint(&trainer, root, &categories)?;
                 eprintln!(
                     "Checkpoint : {} parcours, {:.1} s",
                     trainer.iterations(),
@@ -424,6 +468,7 @@ pub fn train_to_directory(request: TrainRequest) -> Result<AgentMetadata, String
         seed: cfg.seed,
         training_threads: Some(pool.current_num_threads()),
         bucket_sampling: Some(BUCKET_SAMPLING.into()),
+        card_categories: categories,
         num_players: cfg.hand.num_players,
         stack: cfg.hand.stack,
         small_blind: 1,
@@ -435,7 +480,10 @@ pub fn train_to_directory(request: TrainRequest) -> Result<AgentMetadata, String
         trainer.node_count()
     );
     let timer = Instant::now();
-    trainer.abs = Arc::new(Abstraction::new(abstraction_config()).with_canonical_sampling());
+    trainer.abs = Arc::new(
+        Abstraction::with_centroids(trainer.abs.cfg.clone(), trainer.abs.centroids.clone())
+            .with_canonical_sampling(),
+    );
     save_model_with(&request.out, &metadata, |writer| {
         trainer.write_blueprint(writer)
     })?;
@@ -462,12 +510,25 @@ pub fn load_card_table(path: &Path) -> Result<BucketTable, String> {
 }
 
 pub fn precompute_cards(out: &Path, streets: &[usize], threads: usize) -> Result<usize, String> {
+    precompute_cards_with_categories(out, streets, threads, None)
+}
+
+pub fn precompute_cards_with_categories(
+    out: &Path,
+    streets: &[usize],
+    threads: usize,
+    categories: Option<&Path>,
+) -> Result<usize, String> {
     if threads == 0 || streets.is_empty() || streets.iter().any(|s| ![3, 4].contains(s)) {
         return Err("positive threads and flop/turn streets required".into());
     }
     if out.exists() {
         return Err("card table output already exists".into());
     }
+    let centroids = categories
+        .map(card_categories::load)
+        .transpose()?
+        .map(|(categories, _)| categories.centroids);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build()
@@ -476,7 +537,7 @@ pub fn precompute_cards(out: &Path, streets: &[usize], threads: usize) -> Result
         "Precalcul des categories flop/turn : cette etape peut etre longue ; fichier reutilisable."
     );
     let table = pool.install(|| {
-        BucketTable::build_raw(abstraction_config(), streets, &|street, n| {
+        BucketTable::build_with_centroids(abstraction_config(), centroids, streets, &|street, n| {
             eprintln!(
                 "Categories {} : {n}",
                 if street == 3 { "flop" } else { "turn" }
