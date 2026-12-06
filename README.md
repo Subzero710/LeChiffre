@@ -131,7 +131,16 @@ LeChiffre comprend un modèle comportemental hiérarchique utilisant un **Genera
 - **Z₁ — baseline individuelle :** adaptation au comportement observé d'un joueur, initialisée à Z₀.
 - **Z₂ — état momentané :** représentation inférée pour une décision particulière, avec une distinction entre prédiction *avant* l'action et reconstruction *après* l'action.
 
-Le pipeline disponible dans le binaire `lechiffre` couvre l'import CSV/JSON pris en charge, l'export Parquet, l'entraînement hiérarchique, l'évaluation, la reprise de checkpoints et la persistance des baselines individuelles.
+Le pipeline disponible dans le binaire `lechiffre` couvre l'import CSV/JSON pris en charge, l'export Parquet, l'entraînement hiérarchique, l'évaluation, la reprise de checkpoints et la persistance des baselines individuelles. L'entraînement exige un manifeste Train / Validation / Test (`lechiffre.ingestion-hand-split.v2`) validé contre le Parquet ; Personalization utilise un état Z₁ cumulatif par joueur, réinitialisé au début de chaque trajectoire disjointe de `support_hands` mains exploitables ; Support / Query reste réservé aux épisodes Momentary internes à Train. Le test final doit être lancé explicitement sur le checkpoint sélectionné par Validation.
+
+L'export Parquet scelle maintenant la légalité exacte dans `exact_legality.v1.json`.
+Pour un Parquet déjà préparé, la commande `--attach-behaviour-legality` la fixe une
+seule fois depuis les mêmes historiques sources ; ensuite l'entraînement, la
+reprise et les évaluations **ne lisent plus les sources CSV/JSON**. Les checkpoints
+globaux sont versionnés `v13-cubic-bb-nll` et refusent les anciens formats et une légalité différente. Le scorer sizing utilise 3H B-splines cubiques fixes, en coordonnée log1p(BB) normalisée sur les bins ordinaires légaux, identiques à V11. G conserve Adam et apprend la NLL jointe ; le CRPS/pot reste un diagnostic. Le manifeste 70/15/15
+existant reste valide, car les deux Parquet ne changent pas.
+
+Le Blueprint entraîne Z₀/G en mini-batches sur tout Train ; la loss est la NLL jointe action, sizing conditionnel et timing. L’adaptation Z₁ et l’évaluation conservent la NLL jointe ; Personalization entraîne G uniquement à partir de Z₁, avec des mini-batches de toutes les décisions Train des sujets sélectionnés, entrelacées par ordre d'ingestion (même taille que Blueprint), et un état Z₁ cumulatif adapté une fois après chaque main complète, sur des trajectoires disjointes de `support_hands` mains exploitables par joueur. Momentary entraîne G uniquement à partir de Z₂. Les scores des niveaux précédents sont mesurés, sans objectif auxiliaire. La commande `--evaluate-blueprint` permet de contrôler la référence avant Z₂, et `--benchmark-behavioural` mesure NLL et accuracy sur Validation à plusieurs budgets d'historique Z₁, sans utiliser Test.
 
 Les fichiers `configs/hierarchical.example.json` et `configs/hierarchical-resume.example.json` sont **des exemples de structure**, pas des configurations universelles prêtes à entraîner un modèle sur n'importe quel dataset.
 

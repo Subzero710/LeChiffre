@@ -33,38 +33,28 @@ const HAND_INDEX_SEMANTICS: &str =
 const SUBJECT_ID_SEMANTICS: &str = "pseudonymous_grouping_metadata_not_model_feature";
 
 mod analysis;
+mod exact_legality;
 mod hand_split;
 pub use analysis::{
-    BehaviourDatasetAnalysisError, BehaviourDatasetStatistics, DatasetPartition,
-    FloatDistributionSummary, IntegerDistributionSummary, SPLIT_BASIS_POINTS,
-    SUBJECT_SPLIT_ALGORITHM_VERSION, SubjectDatasetSplit, SubjectSplitConfig,
-    SubjectSplitConfigError,
+    BehaviourDatasetAnalysisError, BehaviourDatasetStatistics, FloatDistributionSummary,
+    IntegerDistributionSummary, SPLIT_BASIS_POINTS,
 };
+pub use exact_legality::{EXACT_LEGALITY_FILE_NAME, ExactLegalityError};
 pub use hand_split::{
-    HAND_SPLIT_ALGORITHM_VERSION, HandPartitionEntry, HandSplitError, IngestionHandSplit,
-};
-
-mod sampling;
-pub use sampling::{
-    SUPPORT_QUERY_SAMPLING_ALGORITHM_VERSION, SupportQueryConfig, SupportQueryConfigError,
-    SupportQuerySample, SupportQuerySampleError,
+    DatasetPartitions, EvaluationPartition, HAND_SPLIT_ALGORITHM_VERSION, HandPartitionEntry,
+    HandSplitError, IngestionHandSplit,
 };
 
 mod baseline_adaptation;
 mod training_data;
-pub use training_data::{ExactLegalityProvider, HierarchicalHandSplit, TrainingDataError};
+pub use training_data::{ExactLegalityProvider, TrainingDataError, TrainingEpisodeConfig};
 
 mod hierarchical_training;
 pub use hierarchical_training::{
-    HierarchicalEpochReport, HierarchicalPhase, HierarchicalTrainer, HierarchicalTrainingError,
-    HierarchicalValidationReport,
-};
-
-mod training_episode;
-pub use training_episode::{
-    BehaviourQueryContext, BehaviourQueryDecision, BehaviourQueryTarget, BehaviourTrainingEpisode,
-    BehaviourTrainingEpisodeError, QUERY_CONTEXT_CATEGORICAL_WIDTH, QUERY_CONTEXT_CONTINUOUS_WIDTH,
-    QueryContextCategoricalFeature, QueryContextContinuousFeature,
+    AdaptiveBlueprintConfig, AdaptiveReplayConfig, HierarchicalEpochReport,
+    HierarchicalNllComponents, HierarchicalOptimizationConfig, HierarchicalPhase,
+    HierarchicalTrainer, HierarchicalTrainingError, HierarchicalValidationReport,
+    ReferenceValidationReport, VerifiedHandChronology, Z2_PRIOR_MARGINAL_SAMPLES,
 };
 
 /// Fully validated in-memory view of a committed behavioural Parquet dataset.
@@ -77,6 +67,7 @@ pub struct BehaviourParquetDataset {
     hands: Vec<PersistedHand>,
     subjects: BTreeMap<u64, Vec<SubjectMembership>>,
     event_count: usize,
+    exact_legality: Option<exact_legality::ExactLegalityIndex>,
 }
 
 impl BehaviourParquetDataset {
@@ -92,12 +83,15 @@ impl BehaviourParquetDataset {
         let (summary, hands, event_count) = read_events(&events_path)?;
         let subjects = read_subjects(&subjects_path, summary, &hands)?;
 
-        Ok(Self {
+        let mut dataset = Self {
             summary,
             hands,
             subjects,
             event_count,
-        })
+            exact_legality: None,
+        };
+        dataset.exact_legality = exact_legality::read_index(root, &dataset)?;
+        Ok(dataset)
     }
 
     pub fn summary(&self) -> BehaviourParquetDatasetSummary {
@@ -1128,6 +1122,7 @@ pub enum BehaviourParquetLoadError {
     },
     Arrow(ArrowError),
     Parquet(ParquetError),
+    ExactLegality(exact_legality::ExactLegalityError),
     MissingSuccessMarker {
         path: PathBuf,
     },
@@ -1280,6 +1275,7 @@ impl fmt::Display for BehaviourParquetLoadError {
             Self::Io { path, source } => write!(f, "failed to read {}: {source}", path.display()),
             Self::Arrow(error) => write!(f, "Arrow decoding failed: {error}"),
             Self::Parquet(error) => write!(f, "Parquet decoding failed: {error}"),
+            Self::ExactLegality(error) => write!(f, "exact replay legality failed: {error}"),
             Self::MissingSuccessMarker { path } => {
                 write!(
                     f,
@@ -1481,8 +1477,15 @@ impl std::error::Error for BehaviourParquetLoadError {
             Self::Io { source, .. } => Some(source),
             Self::Arrow(error) => Some(error),
             Self::Parquet(error) => Some(error),
+            Self::ExactLegality(error) => Some(error),
             _ => None,
         }
+    }
+}
+
+impl From<exact_legality::ExactLegalityError> for BehaviourParquetLoadError {
+    fn from(error: exact_legality::ExactLegalityError) -> Self {
+        Self::ExactLegality(error)
     }
 }
 

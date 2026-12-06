@@ -13,6 +13,8 @@ use super::hand_history::{HandHistoryAdapter, HandHistoryAdapterError};
 use super::{AdaptedHand, PlayerId};
 use crate::behavioural::{HandId, LegalActionSpace};
 
+pub(crate) mod chronology;
+
 type AdaptedHandWithLegality = (AdaptedHand, HashMap<(HandId, u32), LegalActionSpace>);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -110,19 +112,10 @@ impl PokerNowAdapter {
     where
         F: FnMut(&str) -> Option<String>,
     {
-        let root: Value = serde_json::from_str(text)
-            .map_err(|error| PokerNowAdapterError::InvalidPokerLaterJson(error.to_string()))?;
-        if root["format"].as_str() != Some("pokerlater-session-log")
-            || root["version"].as_u64() != Some(1)
-        {
-            return Err(PokerNowAdapterError::UnsupportedPokerLaterFormat);
-        }
-
+        let root = parse_pokerlater_log(text)?;
         let small_blind = json_chips(&root["stakes"]["smallBlind"])?;
         let big_blind = json_chips(&root["stakes"]["bigBlind"])?;
-        let raw_hands = root["hands"]
-            .as_array()
-            .ok_or(PokerNowAdapterError::MissingPokerLaterHands)?;
+        let raw_hands = pokerlater_hands(&root)?;
 
         let mut hands = Vec::new();
         let mut rejected = Vec::new();
@@ -131,11 +124,7 @@ impl PokerNowAdapter {
             if raw["final"]["phase"].as_str() != Some("complete") {
                 continue;
             }
-            let source_hand_id = raw["handId"]
-                .as_str()
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| raw["handNo"].to_string());
+            let source_hand_id = pokerlater_source_hand_id(raw);
             match build_pokerlater_hand(
                 session_id,
                 identity_namespace,
@@ -163,6 +152,31 @@ impl PokerNowAdapter {
             exact_legal_actions,
         })
     }
+}
+
+fn parse_pokerlater_log(text: &str) -> Result<Value, PokerNowAdapterError> {
+    let root: Value = serde_json::from_str(text)
+        .map_err(|error| PokerNowAdapterError::InvalidPokerLaterJson(error.to_string()))?;
+    if root["format"].as_str() != Some("pokerlater-session-log")
+        || root["version"].as_u64() != Some(1)
+    {
+        return Err(PokerNowAdapterError::UnsupportedPokerLaterFormat);
+    }
+    Ok(root)
+}
+
+fn pokerlater_hands(root: &Value) -> Result<&Vec<Value>, PokerNowAdapterError> {
+    root["hands"]
+        .as_array()
+        .ok_or(PokerNowAdapterError::MissingPokerLaterHands)
+}
+
+fn pokerlater_source_hand_id(raw: &Value) -> String {
+    raw["handId"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| raw["handNo"].to_string())
 }
 
 fn import_csv_hand<F>(
@@ -210,6 +224,7 @@ fn adapt_parsed_hand(parsed: ParsedHand) -> Result<AdaptedHandWithLegality, Poke
 #[derive(Debug, Clone)]
 struct CsvRow {
     entry: String,
+    at: String,
     order: i64,
 }
 
@@ -232,6 +247,9 @@ fn parse_csv(text: &str) -> Result<Vec<CsvRow>, PokerNowAdapterError> {
         let entry = record
             .get(0)
             .ok_or_else(|| PokerNowAdapterError::InvalidCsv("missing entry".into()))?;
+        let at = record
+            .get(1)
+            .ok_or_else(|| PokerNowAdapterError::InvalidCsv("missing at column".into()))?;
         let order = record
             .get(2)
             .ok_or_else(|| PokerNowAdapterError::InvalidCsv("missing order".into()))?
@@ -239,6 +257,7 @@ fn parse_csv(text: &str) -> Result<Vec<CsvRow>, PokerNowAdapterError> {
             .map_err(|error| PokerNowAdapterError::InvalidCsv(error.to_string()))?;
         rows.push(CsvRow {
             entry: entry.to_owned(),
+            at: at.to_owned(),
             order,
         });
     }
@@ -258,7 +277,7 @@ struct StartLine {
     dealer_name: String,
 }
 
-fn parse_start(entry: &str) -> Result<StartLine, PokerNowHandError> {
+fn parse_start_identity(entry: &str) -> Result<String, PokerNowHandError> {
     let hand_no = entry
         .strip_prefix("-- starting hand #")
         .and_then(|rest| rest.split_whitespace().next())
@@ -270,6 +289,11 @@ fn parse_start(entry: &str) -> Result<StartLine, PokerNowHandError> {
         .filter(|value| !value.is_empty())
         .unwrap_or(hand_no)
         .to_string();
+    Ok(source_hand_id)
+}
+
+fn parse_start(entry: &str) -> Result<StartLine, PokerNowHandError> {
+    let source_hand_id = parse_start_identity(entry)?;
     let dealer_name = entry
         .split("(dealer: \"")
         .nth(1)
@@ -735,11 +759,7 @@ where
         }
     }
 
-    let source_hand_id = raw["handId"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| raw["handNo"].to_string());
+    let source_hand_id = pokerlater_source_hand_id(raw);
     let table_size = players.iter().map(|player| player.seat).max().unwrap_or(0);
 
     Ok(ParsedHand {

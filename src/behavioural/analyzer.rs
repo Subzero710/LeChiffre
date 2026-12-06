@@ -548,6 +548,22 @@ impl AnalyzerGradientBatch {
         self.observations == 0
     }
 
+    pub(crate) fn parameter_gradient_norm(&self) -> f64 {
+        let n = self.observations as f64;
+        [&self.state, &self.posterior]
+            .into_iter()
+            .flat_map(|g| g.weights.iter().chain(&g.bias))
+            .fold(0.0_f64, |norm, &v| norm.hypot(v / n))
+    }
+
+    pub(crate) fn scale_gradient(&mut self, weight: f64) {
+        for layer in [&mut self.state, &mut self.posterior] {
+            for value in layer.weights.iter_mut().chain(&mut layer.bias) {
+                *value *= weight;
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn accumulate_encoded(
         &mut self,

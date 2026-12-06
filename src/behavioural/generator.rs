@@ -4,6 +4,11 @@
 //! bounds. The model never guesses legality or enumerates arbitrary bet sizes.
 //! Trainable reverse-mode gradients and Adam are implemented in Rust directly.
 
+mod campaign;
+pub(crate) use campaign::{
+    JointDistance, JointPrediction, JointProbe, ObjectiveGradient, gradient_components,
+};
+
 use std::f64::consts::PI;
 use std::fmt;
 
@@ -20,10 +25,66 @@ use super::{
     Position, Street,
 };
 
+// Debian's LP64 OpenBLAS CBLAS ABI. All buffers are owned Rust allocations;
+// every call below checks its matrix/vector dimensions before entering C.
+const ROW_MAJOR: i32 = 101;
+const NO_TRANS: i32 = 111;
+const TRANS: i32 = 112;
+
+#[link(name = "openblas")]
+unsafe extern "C" {
+    fn cblas_dgemv(
+        layout: i32,
+        trans: i32,
+        m: i32,
+        n: i32,
+        alpha: f64,
+        a: *const f64,
+        lda: i32,
+        x: *const f64,
+        incx: i32,
+        beta: f64,
+        y: *mut f64,
+        incy: i32,
+    );
+    fn cblas_dger(
+        layout: i32,
+        m: i32,
+        n: i32,
+        alpha: f64,
+        x: *const f64,
+        incx: i32,
+        y: *const f64,
+        incy: i32,
+        a: *mut f64,
+        lda: i32,
+    );
+    fn cblas_dgemm(
+        layout: i32,
+        trans_a: i32,
+        trans_b: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: f64,
+        a: *const f64,
+        lda: i32,
+        b: *const f64,
+        ldb: i32,
+        beta: f64,
+        c: *mut f64,
+        ldc: i32,
+    );
+}
+
 const STREET_COUNT: usize = 4;
 const POSITION_COUNT: usize = 7;
 pub const ACTION_COUNT: usize = 5;
-const MIN_SIZING_SCALE: f64 = 0.1;
+// One all-in logit plus 3H coefficients of a fixed cubic B-spline basis.
+// Keep the dense head dimensions and initialization of the previous scorer.
+fn sizing_outputs(hidden: usize) -> usize {
+    1 + 3 * hidden
+}
 const MIN_TIMING_SCALE: f64 = 0.05;
 
 pub const GENERATOR_CONTEXT_WIDTH: usize =
@@ -208,6 +269,8 @@ pub struct DenseLayer {
     input: usize,
     output: usize,
     weights: Vec<f32>,
+    // Exact f32 -> f64 conversion, refreshed only when Adam changes weights.
+    weights_f64: Vec<f64>,
     bias: Vec<f32>,
 }
 
@@ -220,6 +283,8 @@ impl DenseLayer {
     ) -> Result<Self, GeneratorError> {
         if input == 0
             || output == 0
+            || input > i32::MAX as usize
+            || output > i32::MAX as usize
             || input.checked_mul(output) != Some(weights.len())
             || output != bias.len()
         {
@@ -231,6 +296,7 @@ impl DenseLayer {
         Ok(Self {
             input,
             output,
+            weights_f64: weights.iter().map(|&w| f64::from(w)).collect(),
             weights,
             bias,
         })
@@ -250,32 +316,82 @@ impl DenseLayer {
     }
 
     fn forward(&self, input: &[f64]) -> Vec<f64> {
-        debug_assert_eq!(input.len(), self.input);
-        self.weights
-            .chunks_exact(self.input)
-            .zip(&self.bias)
-            .map(|(row, b)| {
-                row.iter()
-                    .zip(input)
-                    .fold(f64::from(*b), |s, (w, x)| s + f64::from(*w) * x)
-            })
-            .collect()
+        assert_eq!(input.len(), self.input);
+        assert_eq!(self.weights_f64.len(), self.input * self.output);
+        let mut output = self.bias.iter().map(|&b| f64::from(b)).collect::<Vec<_>>();
+        assert_eq!(output.len(), self.output);
+        let m = self.output as i32;
+        let n = self.input as i32;
+        // SAFETY: contiguous row-major m*n matrix, n input and m output
+        // elements, unit strides; dimensions validated in DenseLayer::new.
+        unsafe {
+            cblas_dgemv(
+                ROW_MAJOR,
+                NO_TRANS,
+                m,
+                n,
+                1.0,
+                self.weights_f64.as_ptr(),
+                n,
+                input.as_ptr(),
+                1,
+                1.0,
+                output.as_mut_ptr(),
+                1,
+            );
+        }
+        output
     }
 
     fn backward(
         &self,
         input: &[f64],
         output_gradient: &[f64],
-        gradients: &mut LayerGradients,
+        gradients: Option<&mut LayerGradients>,
     ) -> Vec<f64> {
-        debug_assert_eq!(input.len(), self.input);
-        debug_assert_eq!(output_gradient.len(), self.output);
+        assert_eq!(input.len(), self.input);
+        assert_eq!(output_gradient.len(), self.output);
+        assert_eq!(self.weights_f64.len(), self.input * self.output);
+        let m = self.output as i32;
+        let n = self.input as i32;
         let mut input_gradient = vec![0.0; self.input];
-        for (out, &g) in output_gradient.iter().enumerate() {
-            gradients.bias[out] += g;
-            for i in 0..self.input {
-                gradients.weights[out * self.input + i] += g * input[i];
-                input_gradient[i] += g * f64::from(self.weights[out * self.input + i]);
+        // SAFETY: transpose of the same validated matrix; m input and n output.
+        unsafe {
+            cblas_dgemv(
+                ROW_MAJOR,
+                TRANS,
+                m,
+                n,
+                1.0,
+                self.weights_f64.as_ptr(),
+                n,
+                output_gradient.as_ptr(),
+                1,
+                0.0,
+                input_gradient.as_mut_ptr(),
+                1,
+            );
+        }
+        if let Some(gradients) = gradients {
+            assert_eq!(gradients.weights.len(), self.input * self.output);
+            assert_eq!(gradients.bias.len(), self.output);
+            // SAFETY: outer product of m and n contiguous vectors into m*n.
+            unsafe {
+                cblas_dger(
+                    ROW_MAJOR,
+                    m,
+                    n,
+                    1.0,
+                    output_gradient.as_ptr(),
+                    1,
+                    input.as_ptr(),
+                    1,
+                    gradients.weights.as_mut_ptr(),
+                    n,
+                );
+            }
+            for (b, &delta) in gradients.bias.iter_mut().zip(output_gradient) {
+                *b += delta;
             }
         }
         input_gradient
@@ -286,7 +402,7 @@ impl DenseLayer {
 pub struct GeneratorParameters {
     pub state: DenseLayer,  // tanh(context || Z)
     pub action: DenseLayer, // five action logits
-    pub sizing: DenseLayer, // conditional logistic location, scale, all-in logit
+    pub sizing: DenseLayer, // all-in logit and shared BB-bin scorer coefficients
     pub timing: DenseLayer, // conditional log1p(ms) normal mean and scale
 }
 
@@ -308,6 +424,12 @@ pub struct GeneratorObservation {
 }
 
 impl GeneratorObservation {
+    /// Check exact pre-action legality and exact observed wager against the
+    /// stored chip grid, without requiring a Generator or calculating gradients.
+    pub fn validate_legality(&self, legal: LegalActionSpace) -> Result<(), GeneratorError> {
+        self.validated_facts(legal).map(|_| ())
+    }
+
     fn validated_facts(&self, legal: LegalActionSpace) -> Result<(f32, f32), GeneratorError> {
         if self.context_present.iter().any(|&v| v != 0 && v != 1)
             || self
@@ -416,12 +538,13 @@ impl NeuralBehaviourGenerator {
         let input_width = GENERATOR_CONTEXT_WIDTH
             .checked_add(latent.dimension())
             .ok_or(GeneratorError::InvalidModelShape)?;
-        if latent.dimension() > 4096
+        if hidden < 2
+            || latent.dimension() > 4096
             || parameters.state.input != input_width
             || parameters.action.input != hidden
             || parameters.action.output != ACTION_COUNT
             || parameters.sizing.input != hidden + GENERATOR_SIZING_WIDTH
-            || parameters.sizing.output != 3
+            || parameters.sizing.output != sizing_outputs(hidden)
             || parameters.timing.input != hidden + GENERATOR_TIMING_WIDTH
             || parameters.timing.output != 2
         {
@@ -436,7 +559,7 @@ impl NeuralBehaviourGenerator {
         hidden: usize,
         seed: u64,
     ) -> Result<Self, GeneratorError> {
-        if hidden == 0 || hidden > 4096 || latent.dimension() > 4096 || seed == 0 {
+        if !(2..=4096).contains(&hidden) || latent.dimension() > 4096 || seed == 0 {
             return Err(GeneratorError::InvalidInitialization);
         }
         let mut rng = SeededWeights(seed);
@@ -448,17 +571,26 @@ impl NeuralBehaviourGenerator {
             DenseLayer::new(input, output, weights, vec![0.0; output])
                 .expect("generated finite weights")
         }
+        let state = layer(
+            &mut rng,
+            GENERATOR_CONTEXT_WIDTH + latent.dimension(),
+            hidden,
+        );
+        let action = layer(&mut rng, hidden, ACTION_COUNT);
+        let input = hidden + GENERATOR_SIZING_WIDTH;
+        // Preserve V9's initial state, action, all-in and timing parameters.
+        let initial_allin = layer(&mut rng, input, 3);
+        let timing = layer(&mut rng, hidden + GENERATOR_TIMING_WIDTH, 2);
+        let mut sizing = layer(&mut rng, input, sizing_outputs(hidden));
+        sizing.weights[..input].copy_from_slice(&initial_allin.weights[2 * input..]);
+        sizing.weights_f64[..input].copy_from_slice(&initial_allin.weights_f64[2 * input..]);
         Self::new(
             latent,
             GeneratorParameters {
-                state: layer(
-                    &mut rng,
-                    GENERATOR_CONTEXT_WIDTH + latent.dimension(),
-                    hidden,
-                ),
-                action: layer(&mut rng, hidden, ACTION_COUNT),
-                sizing: layer(&mut rng, hidden + GENERATOR_SIZING_WIDTH, 3),
-                timing: layer(&mut rng, hidden + GENERATOR_TIMING_WIDTH, 2),
+                state,
+                action,
+                sizing,
+                timing,
             },
         )
     }
@@ -782,11 +914,291 @@ fn sigmoid(x: f64) -> f64 {
 fn softplus(x: f64) -> f64 {
     if x > 20.0 { x } else { (1.0 + x.exp()).ln() }
 }
-fn logit(x: f64) -> f64 {
-    (x / (1.0 - x)).ln()
-}
 fn close(x: f32, y: f32) -> bool {
     (x - y).abs() <= 1e-4 * x.abs().max(y.abs()).max(1.0)
+}
+
+// Nearest tenth of a BB (halfway ties upward), computed in exact integers.
+// Ordinary bins contain at least one legal non-all-in chip amount. All-in is
+// separate even when it shares a BB cell with an ordinary amount.
+#[derive(Clone, Copy)]
+struct BbSizingGrid {
+    bounds: WagerBounds,
+    ticks: usize,
+    count: usize,
+    first: i128,
+    dense: bool,
+}
+
+impl BbSizingGrid {
+    fn new(bounds: WagerBounds) -> Result<Self, GeneratorError> {
+        let ticks = bounds.ticks()?;
+        let first = Self::bin(bounds, 0);
+        let dense = 10 * i128::from(bounds.chip_unit) <= i128::from(bounds.big_blind_chips);
+        let count = if ticks == 0 {
+            0
+        } else if dense {
+            usize::try_from(Self::bin(bounds, ticks - 1) - first + 1)
+                .map_err(|_| GeneratorError::InvalidWagerBounds)?
+        } else {
+            ticks
+        };
+        Ok(Self {
+            bounds,
+            ticks,
+            count,
+            first,
+            dense,
+        })
+    }
+
+    fn bin(bounds: WagerBounds, tick: usize) -> i128 {
+        let bb = i128::from(bounds.big_blind_chips);
+        (20 * i128::from(bounds.chips(tick)) + bb) / (2 * bb)
+    }
+
+    fn bin_at(self, position: usize) -> i128 {
+        if self.dense {
+            self.first + position as i128
+        } else {
+            Self::bin(self.bounds, position)
+        }
+    }
+
+    fn position(self, tick: usize) -> Result<usize, GeneratorError> {
+        if tick >= self.ticks {
+            return Err(GeneratorError::InvalidObservedWager);
+        }
+        let position = if self.dense {
+            usize::try_from(Self::bin(self.bounds, tick) - self.first)
+                .map_err(|_| GeneratorError::InvalidObservedWager)?
+        } else {
+            tick
+        };
+        if position >= self.count {
+            return Err(GeneratorError::InvalidObservedWager);
+        }
+        Ok(position)
+    }
+
+    // Project the bin centre onto the legal ordinary chip grid. On an exact
+    // tie choose the lower tick. This is the definition of execution, not a
+    // fallback. A selected bin is guaranteed to have at least one legal tick.
+    fn representative(self, position: usize) -> Result<usize, GeneratorError> {
+        if position >= self.count {
+            return Err(GeneratorError::InvalidObservedWager);
+        }
+        if !self.dense {
+            return Ok(position);
+        }
+        let numerator = self.bin_at(position) * i128::from(self.bounds.big_blind_chips)
+            - 10 * i128::from(self.bounds.min_added_chips);
+        let denominator = 10 * i128::from(self.bounds.chip_unit);
+        let numerator = numerator.max(0);
+        let nearest = numerator / denominator
+            + if 2 * (numerator % denominator) > denominator {
+                1
+            } else {
+                0
+            };
+        let tick = usize::try_from(nearest.min(self.ticks as i128 - 1))
+            .map_err(|_| GeneratorError::InvalidWagerBounds)?;
+        if self.position(tick)? != position {
+            return Err(GeneratorError::InvalidWagerBounds);
+        }
+        Ok(tick)
+    }
+}
+
+fn sizing_softplus(x: f64) -> f64 {
+    x.max(0.0) + (-x.abs()).exp().ln_1p()
+}
+
+// Fixed open-uniform cubic B-splines on the legal ordinary log1p(BB)
+// interval. The knots depend only on legality, never on learned coefficients.
+// K = 3H; use the same output width as the previous ReLU head.
+fn sizing_width(raw: &[f64]) -> Result<usize, GeneratorError> {
+    if raw.len() < 7 || !(raw.len() - 1).is_multiple_of(3) || raw.iter().any(|x| !x.is_finite()) {
+        return Err(GeneratorError::NonFiniteOutput);
+    }
+    Ok(raw.len() - 1)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CubicBasisRow {
+    first: usize,
+    weights: [f64; 4],
+}
+
+// Work in knot-spacing units: the open knot vector is
+// [0,0,0,0,1,...,K-4,K-3,K-3,K-3,K-3]. Cox-de Boor local recursion.
+fn cubic_basis_row(k: usize, x: f64) -> CubicBasisRow {
+    let end = k - 3;
+    let span = if x == end as f64 {
+        k - 1
+    } else {
+        3 + x.floor() as usize
+    };
+    let knot = |i: usize| i.saturating_sub(3).min(end) as f64;
+    let mut weights = [1.0, 0.0, 0.0, 0.0];
+    let mut left = [0.0; 4];
+    let mut right = [0.0; 4];
+    for j in 1..=3 {
+        left[j] = x - knot(span + 1 - j);
+        right[j] = knot(span + j) - x;
+        let mut saved = 0.0;
+        for r in 0..j {
+            let term = weights[r] / (right[r + 1] + left[j - r]);
+            weights[r] = saved + right[r + 1] * term;
+            saved = left[j - r] * term;
+        }
+        weights[j] = saved;
+    }
+    CubicBasisRow {
+        first: span - 3,
+        weights,
+    }
+}
+
+fn spline_coordinate(grid: BbSizingGrid, position: usize, k: usize) -> f64 {
+    // A singleton has no shape degrees of freedom. Its basis is defined at 0.
+    // Subtract integer bins before conversion to avoid cancellation in log1p.
+    let first = grid.bin_at(0);
+    let last = grid.bin_at(grid.count - 1);
+    if position == 0 {
+        0.0
+    } else if position + 1 == grid.count {
+        (k - 3) as f64
+    } else {
+        let base = (10 + first) as f64;
+        let offset = ((grid.bin_at(position) - first) as f64 / base).ln_1p();
+        let span = ((last - first) as f64 / base).ln_1p();
+        (k - 3) as f64 * (offset / span)
+    }
+}
+
+struct SizingShape {
+    basis: Vec<CubicBasisRow>,
+    log_probs: Vec<f64>,
+    width: usize,
+}
+
+impl SizingShape {
+    fn new(grid: BbSizingGrid, raw: &[f64]) -> Result<Self, GeneratorError> {
+        let width = sizing_width(raw)?;
+        if grid.count == 0 {
+            return Err(GeneratorError::InvalidProbabilityMass);
+        }
+        let mut basis = Vec::with_capacity(grid.count);
+        let mut log_probs = Vec::with_capacity(grid.count);
+        for position in 0..grid.count {
+            let x = spline_coordinate(grid, position, width);
+            if !x.is_finite() || x < 0.0 || x > (width - 3) as f64 {
+                return Err(GeneratorError::InvalidWagerBounds);
+            }
+            let row = cubic_basis_row(width, x);
+            let score = row
+                .weights
+                .iter()
+                .enumerate()
+                .map(|(j, w)| w * raw[1 + row.first + j])
+                .sum::<f64>();
+            if !score.is_finite() {
+                return Err(GeneratorError::NonFiniteOutput);
+            }
+            basis.push(row);
+            log_probs.push(score);
+        }
+        let maximum = log_probs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let sum = log_probs.iter().map(|x| (x - maximum).exp()).sum::<f64>();
+        if !sum.is_finite() || sum <= 0.0 {
+            return Err(GeneratorError::InvalidProbabilityMass);
+        }
+        let log_sum = sum.ln();
+        for x in &mut log_probs {
+            *x = (*x - maximum) - log_sum;
+            if !x.is_finite() {
+                return Err(GeneratorError::InvalidProbabilityMass);
+            }
+        }
+        Ok(Self {
+            basis,
+            log_probs,
+            width,
+        })
+    }
+
+    fn log_probability(&self, position: usize) -> Result<f64, GeneratorError> {
+        self.log_probs
+            .get(position)
+            .copied()
+            .ok_or(GeneratorError::InvalidObservedWager)
+    }
+
+    fn sample(&self, draw: f64) -> Result<usize, GeneratorError> {
+        if !draw.is_finite() || !(0.0..1.0).contains(&draw) {
+            return Err(GeneratorError::InvalidRandomDraw);
+        }
+        // Normalize the floating-point sum used by the sampler itself.
+        let total = self.log_probs.iter().map(|p| p.exp()).sum::<f64>();
+        if !total.is_finite() || total <= 0.0 {
+            return Err(GeneratorError::InvalidProbabilityMass);
+        }
+        let mut cumulative = 0.0;
+        for (i, &p) in self.log_probs.iter().enumerate() {
+            cumulative += p.exp();
+            if draw < cumulative / total {
+                return Ok(i);
+            }
+        }
+        Err(GeneratorError::InvalidProbabilityMass)
+    }
+
+    // dNLL/dE_j = q_j - 1(j=observed).
+    fn gradient(
+        &self,
+        observed: usize,
+        raw: &[f64],
+        grad: &mut [f64],
+    ) -> Result<(), GeneratorError> {
+        let n = self.log_probs.len();
+        if observed >= n || raw.len() != self.width + 1 || grad.len() != raw.len() {
+            return Err(GeneratorError::InvalidObservedWager);
+        }
+        let residuals: Vec<f64> = self
+            .log_probs
+            .iter()
+            .enumerate()
+            .map(|(j, p)| p.exp() - if j == observed { 1.0 } else { 0.0 })
+            .collect();
+        self.score_gradient(&residuals, raw, grad)
+    }
+
+    // B^T residual, four nonzero basis weights per bin. Preserve the atom
+    // gradient at index zero. O(N+K) time, no dense Jacobian.
+    fn score_gradient(
+        &self,
+        residuals: &[f64],
+        raw: &[f64],
+        grad: &mut [f64],
+    ) -> Result<(), GeneratorError> {
+        if residuals.len() != self.log_probs.len()
+            || raw.len() != self.width + 1
+            || grad.len() != raw.len()
+        {
+            return Err(GeneratorError::InvalidObservedWager);
+        }
+        grad[1..].fill(0.0);
+        for (row, &d) in self.basis.iter().zip(residuals) {
+            for (j, &w) in row.weights.iter().enumerate() {
+                grad[1 + row.first + j] += w * d;
+            }
+        }
+        if grad.iter().any(|x| !x.is_finite()) {
+            return Err(GeneratorError::NonFiniteGradient);
+        }
+        Ok(())
+    }
 }
 
 fn sample_wager(
@@ -795,27 +1207,17 @@ fn sample_wager(
     size_draw: f64,
     allin_draw: f64,
 ) -> Result<f32, GeneratorError> {
-    let nonallin = bounds.ticks()?;
-    if nonallin == 0 {
-        return Ok(bounds.amount(nonallin));
+    sizing_width(raw)?;
+    let grid = BbSizingGrid::new(bounds)?;
+    if grid.ticks == 0 || allin_draw < sigmoid(raw[0]) {
+        return Ok(bounds.amount(grid.ticks));
     }
-    if allin_draw < sigmoid(raw[2]) {
-        return Ok(bounds.amount(nonallin));
+    if grid.count == 1 {
+        return Ok(bounds.amount(grid.representative(0)?));
     }
-    if nonallin == 1 {
-        return Ok(bounds.amount(0));
-    }
-    let mu = sigmoid(raw[0]);
-    let scale = softplus(raw[1]) + MIN_SIZING_SCALE;
-    let cdf0 = sigmoid(-mu / scale);
-    let cdf1 = sigmoid((1.0 - mu) / scale);
-    let q = cdf0 + size_draw * (cdf1 - cdf0);
-    if !(q > 0.0 && q < 1.0) {
-        return Err(GeneratorError::InvalidProbabilityMass);
-    }
-    let normalized = (mu + scale * logit(q)).clamp(0.0, 1.0);
-    let index = (normalized * (nonallin - 1) as f64).round() as usize;
-    Ok(bounds.amount(index.min(nonallin - 1)))
+    let shape = SizingShape::new(grid, raw)?;
+    let selected = grid.representative(shape.sample(size_draw)?)?;
+    Ok(bounds.amount(selected))
 }
 
 #[derive(Debug, Clone)]
@@ -849,14 +1251,126 @@ impl Gradients {
     }
 }
 
+/// Rows of inputs X and output derivatives D from one fixed G snapshot.
+/// Weight gradients are D^T X; no per-decision weight matrix is allocated.
+#[derive(Debug, Clone, Default)]
+struct LayerProducts {
+    rows: usize,
+    inputs: Vec<f64>,
+    deltas: Vec<f64>,
+}
+impl LayerProducts {
+    fn record(&mut self, input: &[f64], delta: &[f64]) -> Result<(), GeneratorError> {
+        if !input.iter().chain(delta).all(|x| x.is_finite()) {
+            return Err(GeneratorError::NonFiniteGradient);
+        }
+        self.rows = self
+            .rows
+            .checked_add(1)
+            .ok_or(GeneratorError::BatchCountOverflow)?;
+        self.inputs.extend_from_slice(input);
+        self.deltas.extend_from_slice(delta);
+        Ok(())
+    }
+
+    fn append(&mut self, other: Self) {
+        self.rows += other.rows;
+        self.inputs.extend(other.inputs);
+        self.deltas.extend(other.deltas);
+    }
+
+    fn add_to(
+        &self,
+        layer: &DenseLayer,
+        gradients: &mut LayerGradients,
+    ) -> Result<(), GeneratorError> {
+        if self.rows == 0 {
+            return Ok(()); // No observed target for this conditional head.
+        }
+        if self.rows.checked_mul(layer.input) != Some(self.inputs.len())
+            || self.rows.checked_mul(layer.output) != Some(self.deltas.len())
+            || layer.input.checked_mul(layer.output) != Some(gradients.weights.len())
+            || gradients.bias.len() != layer.output
+        {
+            return Err(GeneratorError::InvalidLayerShape);
+        }
+        let k = i32::try_from(self.rows).map_err(|_| GeneratorError::BatchCountOverflow)?;
+        let m = layer.output as i32;
+        let n = layer.input as i32;
+        // SAFETY: D is k*m, X is k*n, output m*n, all contiguous row-major.
+        // Transpose D, accumulate D^T X in the existing gradient buffer.
+        unsafe {
+            cblas_dgemm(
+                ROW_MAJOR,
+                TRANS,
+                NO_TRANS,
+                m,
+                n,
+                k,
+                1.0,
+                self.deltas.as_ptr(),
+                m,
+                self.inputs.as_ptr(),
+                n,
+                1.0,
+                gradients.weights.as_mut_ptr(),
+                n,
+            );
+        }
+        for row in self.deltas.chunks_exact(layer.output) {
+            for (b, &d) in gradients.bias.iter_mut().zip(row) {
+                *b += d;
+            }
+        }
+        if !gradients
+            .weights
+            .iter()
+            .chain(&gradients.bias)
+            .all(|x| x.is_finite())
+        {
+            return Err(GeneratorError::NonFiniteGradient);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct MatrixProducts {
+    state: LayerProducts,
+    action: LayerProducts,
+    sizing: LayerProducts,
+    timing: LayerProducts,
+}
+impl MatrixProducts {
+    fn append(&mut self, other: Self) {
+        self.state.append(other.state);
+        self.action.append(other.action);
+        self.sizing.append(other.sizing);
+        self.timing.append(other.timing);
+    }
+    fn add_to(
+        &self,
+        model: &GeneratorParameters,
+        grads: &mut Gradients,
+    ) -> Result<(), GeneratorError> {
+        self.state.add_to(&model.state, &mut grads.state)?;
+        self.action.add_to(&model.action, &mut grads.action)?;
+        self.sizing.add_to(&model.sizing, &mut grads.sizing)?;
+        self.timing.add_to(&model.timing, &mut grads.timing)?;
+        Ok(())
+    }
+}
+
 /// Gradients accumulated against one immutable Generator parameter snapshot.
 /// No optimizer step occurs until `Adam::apply_batch` is called. Per-decision
 /// `TrainingLoss.latent_gradient` can be propagated to A before that update.
 #[derive(Debug, Clone)]
 pub struct GeneratorGradientBatch {
-    parameter_snapshot: GeneratorParameters,
+    model_snapshot: NeuralBehaviourGenerator,
     gradients: Gradients,
+    matrix_products: MatrixProducts,
     observations: usize,
+    total_weight: f64,
     loss_total: f64,
     loss_action: f64,
     loss_sizing: f64,
@@ -867,9 +1381,11 @@ pub struct GeneratorGradientBatch {
 impl GeneratorGradientBatch {
     pub fn new(model: &NeuralBehaviourGenerator) -> Self {
         Self {
-            parameter_snapshot: model.parameters.clone(),
+            model_snapshot: model.clone(),
             gradients: Gradients::new(&model.parameters),
+            matrix_products: MatrixProducts::default(),
             observations: 0,
+            total_weight: 0.0,
             loss_total: 0.0,
             loss_action: 0.0,
             loss_sizing: 0.0,
@@ -893,9 +1409,75 @@ impl GeneratorGradientBatch {
         observation: &GeneratorObservation,
         legal: &LegalActionSpace,
     ) -> Result<TrainingLoss, GeneratorError> {
+        self.accumulate_weighted_encoded(model, profile, observation, legal, 1.0)
+    }
+
+    /// Score against this batch's owned immutable snapshot. The caller cannot
+    /// supply a different G; Adam::apply_batch still checks the live model.
+    /// This removes a full parameter equality scan for each training decision.
+    pub fn accumulate_snapshot_encoded(
+        &mut self,
+        profile: &BehaviourProfile,
+        observation: &GeneratorObservation,
+        legal: &LegalActionSpace,
+    ) -> Result<TrainingLoss, GeneratorError> {
+        let mut products = MatrixProducts::default();
+        let loss = backprop_encoded(
+            &self.model_snapshot,
+            profile,
+            observation,
+            *legal,
+            None,
+            Some(&mut products),
+        )?;
+        let observations = self
+            .observations
+            .checked_add(1)
+            .ok_or(GeneratorError::BatchCountOverflow)?;
+        if observations > i32::MAX as usize {
+            return Err(GeneratorError::BatchCountOverflow);
+        }
+        let total_weight = self.total_weight + 1.0;
+        let totals = [
+            self.loss_total + loss.total,
+            self.loss_action + loss.action,
+            self.loss_sizing + loss.sizing,
+            self.loss_timing + loss.timing,
+        ];
+        let next_latent = self
+            .latent_gradient_sum
+            .iter()
+            .zip(&loss.latent_gradient)
+            .map(|(&current, &delta)| current + f64::from(delta))
+            .collect::<Vec<_>>();
+        if !total_weight.is_finite() || !totals.iter().chain(&next_latent).all(|x| x.is_finite()) {
+            return Err(GeneratorError::NonFiniteGradient);
+        }
+        // All per-row checks passed. GEMM is deferred to apply_batch.
+        self.matrix_products.append(products);
+        self.observations = observations;
+        self.total_weight = total_weight;
+        self.loss_total = totals[0];
+        self.loss_action = totals[1];
+        self.loss_sizing = totals[2];
+        self.loss_timing = totals[3];
+        self.latent_gradient_sum = next_latent;
+        Ok(loss)
+    }
+
+    /// Accumulate a positive, explicit objective weight. The returned loss and
+    /// latent gradient are unweighted; callers may use them for a separate A objective.
+    pub fn accumulate_weighted_encoded(
+        &mut self,
+        model: &NeuralBehaviourGenerator,
+        profile: &BehaviourProfile,
+        observation: &GeneratorObservation,
+        legal: &LegalActionSpace,
+        weight: f64,
+    ) -> Result<TrainingLoss, GeneratorError> {
         self.check_model(model)?;
         let (loss, gradients) = loss_gradients_encoded(model, profile, observation, *legal)?;
-        self.add_loss_gradients(loss, gradients)
+        self.add_loss_gradients(loss, gradients, weight)
     }
 
     pub fn accumulate(
@@ -908,11 +1490,11 @@ impl GeneratorGradientBatch {
     ) -> Result<TrainingLoss, GeneratorError> {
         self.check_model(model)?;
         let (loss, gradients) = loss_gradients(model, profile, context, *legal, observed)?;
-        self.add_loss_gradients(loss, gradients)
+        self.add_loss_gradients(loss, gradients, 1.0)
     }
 
     fn check_model(&self, model: &NeuralBehaviourGenerator) -> Result<(), GeneratorError> {
-        if model.parameters != self.parameter_snapshot
+        if model.parameters != self.model_snapshot.parameters
             || model.latent.dimension() != self.latent_gradient_sum.len()
         {
             return Err(GeneratorError::BatchModelChanged);
@@ -924,35 +1506,42 @@ impl GeneratorGradientBatch {
         &mut self,
         loss: TrainingLoss,
         gradients: Gradients,
+        weight: f64,
     ) -> Result<TrainingLoss, GeneratorError> {
+        let total_weight = self.total_weight + weight;
+        if !weight.is_finite() || weight <= 0.0 || !total_weight.is_finite() {
+            return Err(GeneratorError::InvalidBatchWeight);
+        }
         let observations = self
             .observations
             .checked_add(1)
             .ok_or(GeneratorError::BatchCountOverflow)?;
-        let mut summed = self.gradients.clone();
-        fn sum_layer(target: &mut LayerGradients, source: &LayerGradients) {
-            for (total, delta) in target.weights.iter_mut().zip(&source.weights) {
-                *total += delta;
+        // Reuse the consumed per-observation buffer as the candidate sum.
+        // The previous accumulator is untouched until all checks pass.
+        let mut summed = gradients;
+        fn sum_layer(candidate: &mut LayerGradients, previous: &LayerGradients, weight: f64) {
+            for (delta, total) in candidate.weights.iter_mut().zip(&previous.weights) {
+                *delta = *total + weight * *delta;
             }
-            for (total, delta) in target.bias.iter_mut().zip(&source.bias) {
-                *total += delta;
+            for (delta, total) in candidate.bias.iter_mut().zip(&previous.bias) {
+                *delta = *total + weight * *delta;
             }
         }
-        sum_layer(&mut summed.state, &gradients.state);
-        sum_layer(&mut summed.action, &gradients.action);
-        sum_layer(&mut summed.sizing, &gradients.sizing);
-        sum_layer(&mut summed.timing, &gradients.timing);
+        sum_layer(&mut summed.state, &self.gradients.state, weight);
+        sum_layer(&mut summed.action, &self.gradients.action, weight);
+        sum_layer(&mut summed.sizing, &self.gradients.sizing, weight);
+        sum_layer(&mut summed.timing, &self.gradients.timing, weight);
         let totals = [
-            self.loss_total + loss.total,
-            self.loss_action + loss.action,
-            self.loss_sizing + loss.sizing,
-            self.loss_timing + loss.timing,
+            self.loss_total + weight * loss.total,
+            self.loss_action + weight * loss.action,
+            self.loss_sizing + weight * loss.sizing,
+            self.loss_timing + weight * loss.timing,
         ];
         let next_latent = self
             .latent_gradient_sum
             .iter()
             .zip(&loss.latent_gradient)
-            .map(|(&current, &delta)| current + f64::from(delta))
+            .map(|(&current, &delta)| current + weight * f64::from(delta))
             .collect::<Vec<_>>();
         let finite_layer = |layer: &LayerGradients| {
             layer
@@ -976,6 +1565,7 @@ impl GeneratorGradientBatch {
         }
         self.gradients = summed;
         self.observations = observations;
+        self.total_weight = total_weight;
         self.loss_total = totals[0];
         self.loss_action = totals[1];
         self.loss_sizing = totals[2];
@@ -988,7 +1578,7 @@ impl GeneratorGradientBatch {
         if self.observations == 0 {
             return Err(GeneratorError::EmptyBatch);
         }
-        let n = self.observations as f64;
+        let n = self.total_weight;
         let latent_gradient = self
             .latent_gradient_sum
             .iter()
@@ -1011,7 +1601,9 @@ impl GeneratorGradientBatch {
             return Err(GeneratorError::EmptyBatch);
         }
         let mut result = self.gradients.clone();
-        let n = self.observations as f64;
+        self.matrix_products
+            .add_to(&self.model_snapshot.parameters, &mut result)?;
+        let n = self.total_weight;
         for layer in [
             &mut result.state,
             &mut result.action,
@@ -1027,6 +1619,7 @@ impl GeneratorGradientBatch {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+/// Joint NLL and its latent gradient.
 pub struct TrainingLoss {
     pub total: f64,
     pub action: f64,
@@ -1036,7 +1629,18 @@ pub struct TrainingLoss {
     pub latent_gradient: Vec<f32>,
 }
 
-/// Explicit, differentiable negative-log-likelihood and reverse-mode gradients.
+/// Read-only NLL decomposition without constructing or backpropagating model gradients.
+/// The joint total uses the exact same action mask, wager bins, and timing
+/// density as training and Z1 adaptation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScoringLoss {
+    pub total: f64,
+    pub action: f64,
+    pub sizing: f64,
+    pub timing: f64,
+}
+
+/// Differentiable training objective and reverse-mode gradients.
 /// The training caller supplies each observed decision's *actual* legal space.
 fn loss_gradients(
     model: &NeuralBehaviourGenerator,
@@ -1070,8 +1674,28 @@ fn loss_gradients_encoded(
     observation: &GeneratorObservation,
     legal: LegalActionSpace,
 ) -> Result<(TrainingLoss, Gradients), GeneratorError> {
+    let mut gradients = Gradients::new(&model.parameters);
+    let loss = backprop_encoded(
+        model,
+        profile,
+        observation,
+        legal,
+        Some(&mut gradients),
+        None,
+    )?;
+    Ok((loss, gradients))
+}
+
+fn backprop_encoded(
+    model: &NeuralBehaviourGenerator,
+    profile: &BehaviourProfile,
+    observation: &GeneratorObservation,
+    legal: LegalActionSpace,
+    gradients: Option<&mut Gradients>,
+    products: Option<&mut MatrixProducts>,
+) -> Result<TrainingLoss, GeneratorError> {
     let (stack, to_call) = observation.validated_facts(legal)?;
-    loss_gradients_features(
+    backprop_features(
         model,
         profile,
         encoded_context_features(
@@ -1084,9 +1708,13 @@ fn loss_gradients_encoded(
         &observation.observed,
         stack,
         to_call,
+        gradients,
+        products,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn loss_gradients_features(
     model: &NeuralBehaviourGenerator,
     profile: &BehaviourProfile,
@@ -1096,6 +1724,35 @@ fn loss_gradients_features(
     actor_stack: f32,
     to_call: f32,
 ) -> Result<(TrainingLoss, Gradients), GeneratorError> {
+    let mut gradients = Gradients::new(&model.parameters);
+    let loss = backprop_features(
+        model,
+        profile,
+        encoded,
+        legal,
+        action,
+        actor_stack,
+        to_call,
+        Some(&mut gradients),
+        None,
+        None,
+    )?;
+    Ok((loss, gradients))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn backprop_features(
+    model: &NeuralBehaviourGenerator,
+    profile: &BehaviourProfile,
+    encoded: Vec<f64>,
+    legal: LegalActionSpace,
+    action: &ObservedAction,
+    actor_stack: f32,
+    to_call: f32,
+    mut grads: Option<&mut Gradients>,
+    mut products: Option<&mut MatrixProducts>,
+    mut components: Option<&mut [Vec<f64>; 3]>,
+) -> Result<TrainingLoss, GeneratorError> {
     let forward = model.forward_features(profile, encoded, legal)?;
     let k = usize::from(action_id(action.kind));
     let probability = forward.probabilities[k];
@@ -1103,17 +1760,26 @@ fn loss_gradients_features(
         return Err(GeneratorError::InvalidProbabilityMass);
     }
     let action_loss = -probability.ln();
-    let mut grads = Gradients::new(&model.parameters);
     let mut state_gradient = vec![0.0; forward.state.len()];
     let mut logits_gradient = forward.probabilities;
     logits_gradient[k] -= 1.0;
+    if let Some(p) = products.as_deref_mut() {
+        p.action.record(&forward.state, &logits_gradient)?;
+    }
     add(
         &mut state_gradient,
-        &model
-            .parameters
-            .action
-            .backward(&forward.state, &logits_gradient, &mut grads.action),
+        &model.parameters.action.backward(
+            &forward.state,
+            &logits_gradient,
+            grads.as_deref_mut().map(|g| &mut g.action),
+        ),
     );
+
+    if let Some(parts) = components.as_deref_mut() {
+        parts[0] = state_gradient.clone();
+        parts[1] = vec![0.0; forward.state.len()];
+        parts[2] = vec![0.0; forward.state.len()];
+    }
 
     let amount = match action.kind {
         ActionKind::Fold | ActionKind::Check => 0.0,
@@ -1133,10 +1799,17 @@ fn loss_gradients_features(
         let raw = model.parameters.sizing.forward(&input);
         let (loss, grad) = sizing_nll(bounds, index, &raw)?;
         sizing_loss = loss;
-        let prev = model
-            .parameters
-            .sizing
-            .backward(&input, &grad, &mut grads.sizing);
+        if let Some(p) = products.as_deref_mut() {
+            p.sizing.record(&input, &grad)?;
+        }
+        let prev = model.parameters.sizing.backward(
+            &input,
+            &grad,
+            grads.as_deref_mut().map(|g| &mut g.sizing),
+        );
+        if let Some(parts) = components.as_deref_mut() {
+            parts[1] = prev[..forward.state.len()].to_vec();
+        }
         add(&mut state_gradient, &prev[..forward.state.len()]);
     }
 
@@ -1156,20 +1829,42 @@ fn loss_gradients_features(
             residual / (sigma * sigma),
             (1.0 / sigma - residual * residual / sigma.powi(3)) * sigmoid(raw[1]),
         ];
-        let prev = model
-            .parameters
-            .timing
-            .backward(&input, &grad, &mut grads.timing);
+        if let Some(p) = products.as_deref_mut() {
+            p.timing.record(&input, &grad)?;
+        }
+        let prev = model.parameters.timing.backward(
+            &input,
+            &grad,
+            grads.as_deref_mut().map(|g| &mut g.timing),
+        );
+        if let Some(parts) = components.as_deref_mut() {
+            parts[2] = prev[..forward.state.len()].to_vec();
+        }
         add(&mut state_gradient, &prev[..forward.state.len()]);
+    }
+    if let Some(parts) = components {
+        for part in parts {
+            for (g, &s) in part.iter_mut().zip(&forward.state) {
+                *g *= 1.0 - s * s;
+            }
+            let input = model.parameters.state.backward(&forward.input, part, None);
+            *part = input[GENERATOR_CONTEXT_WIDTH..].to_vec();
+            if part.iter().any(|x| !x.is_finite()) {
+                return Err(GeneratorError::NonFiniteGradient);
+            }
+        }
     }
     for (g, &s) in state_gradient.iter_mut().zip(&forward.state) {
         *g *= 1.0 - s * s;
     }
-    let input_gradient =
-        model
-            .parameters
-            .state
-            .backward(&forward.input, &state_gradient, &mut grads.state);
+    if let Some(p) = products {
+        p.state.record(&forward.input, &state_gradient)?;
+    }
+    let input_gradient = model.parameters.state.backward(
+        &forward.input,
+        &state_gradient,
+        grads.map(|g| &mut g.state),
+    );
     let latent_gradient = input_gradient[GENERATOR_CONTEXT_WIDTH..]
         .iter()
         .map(|&x| x as f32)
@@ -1178,16 +1873,13 @@ fn loss_gradients_features(
     if !total.is_finite() || input_gradient.iter().any(|x| !x.is_finite()) {
         return Err(GeneratorError::NonFiniteGradient);
     }
-    Ok((
-        TrainingLoss {
-            total,
-            action: action_loss,
-            sizing: sizing_loss,
-            timing: timing_loss,
-            latent_gradient,
-        },
-        grads,
-    ))
+    Ok(TrainingLoss {
+        total,
+        action: action_loss,
+        sizing: sizing_loss,
+        timing: timing_loss,
+        latent_gradient,
+    })
 }
 
 fn add(target: &mut [f64], source: &[f64]) {
@@ -1196,51 +1888,117 @@ fn add(target: &mut [f64], source: &[f64]) {
     }
 }
 
-/// Mixed distribution: exact atom at the stack maximum, logistic-binned mass
-/// at every other *legal chip increment*. No arbitrarily sampled candidate grid.
+/// Exact mixed mass: all-in Bernoulli, then softmax over occupied 0.1 BB bins.
+fn sizing_objective(
+    bounds: WagerBounds,
+    index: usize,
+    raw: &[f64],
+    mut gradient: Option<&mut [f64]>,
+) -> Result<f64, GeneratorError> {
+    sizing_width(raw)?;
+    let grid = BbSizingGrid::new(bounds)?;
+    if index > grid.ticks {
+        return Err(GeneratorError::InvalidObservedWager);
+    }
+    if grid.ticks == 0 {
+        return Ok(0.0);
+    }
+    let allin = index == grid.ticks;
+    let mut loss = sizing_softplus(if allin { -raw[0] } else { raw[0] });
+    if let Some(g) = gradient.as_deref_mut() {
+        g[0] = if allin {
+            -sigmoid(-raw[0])
+        } else {
+            sigmoid(raw[0])
+        };
+    }
+    if !allin && grid.count > 1 {
+        let position = grid.position(index)?;
+        let shape = SizingShape::new(grid, raw)?;
+        loss -= shape.log_probability(position)?;
+        if let Some(g) = gradient {
+            shape.gradient(position, raw, g)?;
+        }
+    }
+    if !loss.is_finite() {
+        return Err(GeneratorError::NonFiniteGradient);
+    }
+    Ok(loss)
+}
+
 fn sizing_nll(
     bounds: WagerBounds,
     index: usize,
     raw: &[f64],
-) -> Result<(f64, [f64; 3]), GeneratorError> {
-    let count = bounds.ticks()?;
-    if count == 0 {
-        return Ok((0.0, [0.0; 3]));
-    }
-    let allin = index == count;
-    let atom = sigmoid(raw[2]);
-    let mut loss = if allin {
-        softplus(-raw[2])
-    } else {
-        softplus(raw[2])
-    };
-    let mut gradient = [0.0, 0.0, atom - if allin { 1.0 } else { 0.0 }];
-    if allin || count == 1 {
-        return Ok((loss, gradient));
-    }
+) -> Result<(f64, Vec<f64>), GeneratorError> {
+    let mut gradient = vec![0.0; raw.len()];
+    let loss = sizing_objective(bounds, index, raw, Some(&mut gradient))?;
+    Ok((loss, gradient))
+}
 
-    let denominator = (count - 1) as f64;
-    let low = ((index as f64 - 0.5) / denominator).max(0.0);
-    let high = ((index as f64 + 0.5) / denominator).min(1.0);
-    let mu = sigmoid(raw[0]);
-    let sigma = softplus(raw[1]) + MIN_SIZING_SCALE;
-    let cdf = |x: f64| sigmoid((x - mu) / sigma);
-    let (a, b, c, d) = (cdf(low), cdf(high), cdf(0.0), cdf(1.0));
-    let mass = b - a;
-    let normalizer = d - c;
-    if mass <= 0.0 || normalizer <= 0.0 || !mass.is_finite() {
-        return Err(GeneratorError::InvalidProbabilityMass);
+/// Test-only CRPS reference for the executable distribution, divided by the pre-action pot.
+/// The observed amount is the exact legal amount in BB, not a chip class.
+/// Integer differences avoid subtracting large nearly equal floating amounts.
+/// The all-in atom is included in the same CDF, not an extra Bernoulli loss.
+#[cfg(test)]
+fn sizing_crps(
+    bounds: WagerBounds,
+    index: usize,
+    raw: &[f64],
+    pot_bb: f64,
+) -> Result<(f64, Vec<f64>), GeneratorError> {
+    sizing_width(raw)?;
+    let grid = BbSizingGrid::new(bounds)?;
+    if index > grid.ticks {
+        return Err(GeneratorError::InvalidObservedWager);
     }
-    loss -= (mass / normalizer).ln();
-    let dmu = |_x: f64, f: f64| -f * (1.0 - f) / sigma;
-    let dsigma = |x: f64, f: f64| -(x - mu) * f * (1.0 - f) / (sigma * sigma);
-    let dloss_dmu =
-        -((dmu(high, b) - dmu(low, a)) / mass - (dmu(1.0, d) - dmu(0.0, c)) / normalizer);
-    let dloss_dsigma = -((dsigma(high, b) - dsigma(low, a)) / mass
-        - (dsigma(1.0, d) - dsigma(0.0, c)) / normalizer);
-    gradient[0] = dloss_dmu * mu * (1.0 - mu);
-    gradient[1] = dloss_dsigma * sigmoid(raw[1]);
-    if !loss.is_finite() || gradient.iter().any(|v| !v.is_finite()) {
+    let pot_chips = pot_bb * bounds.big_blind_chips as f64;
+    if !pot_chips.is_finite() || pot_chips <= 0.0 {
+        return Err(GeneratorError::InvalidLegalActions);
+    }
+    let mut gradient = vec![0.0; raw.len()];
+    if grid.ticks == 0 {
+        return Ok((0.0, gradient));
+    }
+    let shape = SizingShape::new(grid, raw)?;
+    let q: Vec<f64> = shape.log_probs.iter().map(|p| p.exp()).collect();
+    let a = sigmoid(raw[0]);
+    let b = sigmoid(-raw[0]);
+    let observed = bounds.chips(index);
+    let mut lo = bounds.chips(grid.representative(0)?);
+    let mut loss = (lo - observed).max(0) as f64 / pot_chips;
+    let mut cumulative = 0.0;
+    let mut cdf_gradient = Vec::with_capacity(grid.count);
+    for (j, &probability) in q.iter().enumerate() {
+        cumulative += b * probability;
+        let hi = if j + 1 == grid.count {
+            bounds.max_added_chips
+        } else {
+            bounds.chips(grid.representative(j + 1)?)
+        };
+        if hi <= lo {
+            return Err(GeneratorError::InvalidWagerBounds);
+        }
+        let split = observed.clamp(lo, hi);
+        let left = (split - lo) as f64 / pot_chips;
+        let right = (hi - split) as f64 / pot_chips;
+        loss += left * cumulative.powi(2) + right * (cumulative - 1.0).powi(2);
+        cdf_gradient.push(2.0 * (left * cumulative + right * (cumulative - 1.0)));
+        lo = hi;
+    }
+    // dL/d(mass_j) is a suffix sum of interval CDF derivatives.
+    let mut suffix = 0.0;
+    for value in cdf_gradient.iter_mut().rev() {
+        suffix += *value;
+        *value = suffix;
+    }
+    let mean: f64 = q.iter().zip(&cdf_gradient).map(|(p, d)| p * d).sum();
+    gradient[0] = -a * b * mean;
+    for (d, &p) in cdf_gradient.iter_mut().zip(&q) {
+        *d = b * p * (*d - mean);
+    }
+    shape.score_gradient(&cdf_gradient, raw, &mut gradient)?;
+    if !loss.is_finite() || gradient.iter().any(|x| !x.is_finite()) {
         return Err(GeneratorError::NonFiniteGradient);
     }
     Ok((loss, gradient))
@@ -1298,6 +2056,9 @@ impl LayerMoments {
             .zip(self.mb.iter_mut().zip(self.vb.iter_mut()))
         {
             adam_value(b, *g, m, v, rate, beta1_correction, beta2_correction)?;
+        }
+        for (cached, &weight) in layer.weights_f64.iter_mut().zip(&layer.weights) {
+            *cached = f64::from(weight);
         }
         Ok(())
     }
@@ -1377,7 +2138,7 @@ impl Adam {
         })
     }
 
-    /// One raw game decision: NLL, reverse-mode backprop, then Adam.
+    /// One raw game decision: joint action/sizing/timing NLL, then Adam.
     pub fn train_step(
         &mut self,
         model: &mut NeuralBehaviourGenerator,
@@ -1434,6 +2195,15 @@ impl Adam {
         loss: TrainingLoss,
         gradients: Gradients,
     ) -> Result<TrainingLoss, GeneratorError> {
+        self.apply_gradients(model, &gradients)?;
+        Ok(loss)
+    }
+
+    fn apply_gradients(
+        &mut self,
+        model: &mut NeuralBehaviourGenerator,
+        gradients: &Gradients,
+    ) -> Result<(), GeneratorError> {
         if !self.moments.matches(&model.parameters) {
             return Err(GeneratorError::OptimizerModelMismatch);
         }
@@ -1443,11 +2213,11 @@ impl Adam {
             .ok_or(GeneratorError::OptimizerStepOverflow)?;
         let mut parameters = model.parameters.clone();
         let mut moments = self.moments.clone();
-        moments.update(&mut parameters, &gradients, self.learning_rate, step)?;
+        moments.update(&mut parameters, gradients, self.learning_rate, step)?;
         model.parameters = parameters;
         self.moments = moments;
         self.step = step;
-        Ok(loss)
+        Ok(())
     }
 
     pub fn evaluate(
@@ -1468,7 +2238,7 @@ impl Adam {
         observation: &GeneratorObservation,
         legal: &LegalActionSpace,
     ) -> Result<TrainingLoss, GeneratorError> {
-        loss_gradients_encoded(model, profile, observation, *legal).map(|(loss, _)| loss)
+        backprop_encoded(model, profile, observation, *legal, None, None)
     }
 
     pub fn steps(&self) -> u64 {
@@ -1485,7 +2255,221 @@ impl NeuralBehaviourGenerator {
         observation: &GeneratorObservation,
         legal: &LegalActionSpace,
     ) -> Result<TrainingLoss, GeneratorError> {
-        loss_gradients_encoded(self, profile, observation, *legal).map(|(loss, _)| loss)
+        backprop_encoded(self, profile, observation, *legal, None, None)
+    }
+
+    /// Diagnostic only: exact separate action, sizing and timing derivatives at fixed G.
+    pub(crate) fn diagnostic_component_gradients(
+        &self,
+        profile: &BehaviourProfile,
+        observation: &GeneratorObservation,
+        legal: &LegalActionSpace,
+    ) -> Result<[Vec<f64>; 3], GeneratorError> {
+        let (stack, to_call) = observation.validated_facts(*legal)?;
+        let mut parts = [Vec::new(), Vec::new(), Vec::new()];
+        backprop_features(
+            self,
+            profile,
+            encoded_context_features(
+                observation.street,
+                observation.actor_position,
+                &observation.context_values,
+                &observation.context_present,
+            ),
+            *legal,
+            &observation.observed,
+            stack,
+            to_call,
+            None,
+            None,
+            Some(&mut parts),
+        )?;
+        Ok(parts)
+    }
+
+    /// Action-only likelihood and latent derivative; no sizing/timing inference.
+    pub(crate) fn diagnostic_action_gradient(
+        &self,
+        profile: &BehaviourProfile,
+        observation: &GeneratorObservation,
+        legal: &LegalActionSpace,
+    ) -> Result<(f64, Vec<f64>), GeneratorError> {
+        observation.validated_facts(*legal)?;
+        let pass = self.forward_features(
+            profile,
+            encoded_context_features(
+                observation.street,
+                observation.actor_position,
+                &observation.context_values,
+                &observation.context_present,
+            ),
+            *legal,
+        )?;
+        let k = usize::from(action_id(observation.observed.kind));
+        let p = pass.probabilities[k];
+        if !p.is_finite() || p <= 0.0 {
+            return Err(GeneratorError::InvalidProbabilityMass);
+        }
+        let mut delta = pass.probabilities;
+        delta[k] -= 1.0;
+        let mut state = self.parameters.action.backward(&pass.state, &delta, None);
+        for (g, &v) in state.iter_mut().zip(&pass.state) {
+            *g *= 1.0 - v * v;
+        }
+        let input = self.parameters.state.backward(&pass.input, &state, None);
+        if input.iter().any(|x| !x.is_finite()) {
+            return Err(GeneratorError::NonFiniteGradient);
+        }
+        Ok((-p.ln(), input[GENERATOR_CONTEXT_WIDTH..].to_vec()))
+    }
+
+    /// Exact predictive action scores: for every legal action return its
+    /// model probability and gradient of log p(a | C, Z). No observed-action
+    /// weighting, sampling, sizing or timing gradient enters these scores.
+    pub(crate) fn predictive_action_scores_encoded(
+        &self,
+        profile: &BehaviourProfile,
+        observation: &GeneratorObservation,
+        legal: &LegalActionSpace,
+    ) -> Result<Vec<(f64, Vec<f64>)>, GeneratorError> {
+        // Validate the stored row, but only pre-action context and legality
+        // enter the predictive distribution or its derivative.
+        observation.validated_facts(*legal)?;
+        let pass = self.forward_features(
+            profile,
+            encoded_context_features(
+                observation.street,
+                observation.actor_position,
+                &observation.context_values,
+                &observation.context_present,
+            ),
+            *legal,
+        )?;
+        let mut scores = Vec::new();
+        for kind in KINDS {
+            if !legal.allowed(kind) {
+                continue;
+            }
+            let k = usize::from(action_id(kind));
+            let p = pass.probabilities[k];
+            if !p.is_finite() || p <= 0.0 {
+                return Err(GeneratorError::InvalidProbabilityMass);
+            }
+            let mut delta = pass.probabilities.map(|x| -x);
+            delta[k] += 1.0;
+            let mut state = self.parameters.action.backward(&pass.state, &delta, None);
+            for (g, &v) in state.iter_mut().zip(&pass.state) {
+                *g *= 1.0 - v * v;
+            }
+            let input = self.parameters.state.backward(&pass.input, &state, None);
+            if input.iter().any(|x| !x.is_finite()) {
+                return Err(GeneratorError::NonFiniteGradient);
+            }
+            scores.push((p, input[GENERATOR_CONTEXT_WIDTH..].to_vec()));
+        }
+        Ok(scores)
+    }
+
+    /// Forward-only joint NLL for Monte Carlo validation. Never computes dL/dZ
+    /// or model gradients; use evaluate_observation_encoded for Z1 adaptation.
+    pub fn score_observation_encoded(
+        &self,
+        profile: &BehaviourProfile,
+        observation: &GeneratorObservation,
+        legal: &LegalActionSpace,
+    ) -> Result<ScoringLoss, GeneratorError> {
+        self.score_observation_with_probabilities_encoded(profile, observation, legal)
+            .map(|(loss, _)| loss)
+    }
+
+    /// Action-only predictive distribution, without scoring sizing or timing.
+    pub(crate) fn predictive_action_probabilities_encoded(
+        &self,
+        profile: &BehaviourProfile,
+        observation: &GeneratorObservation,
+        legal: &LegalActionSpace,
+    ) -> Result<[f64; ACTION_COUNT], GeneratorError> {
+        observation.validated_facts(*legal)?;
+        let pass = self.forward_features(
+            profile,
+            encoded_context_features(
+                observation.street,
+                observation.actor_position,
+                &observation.context_values,
+                &observation.context_present,
+            ),
+            *legal,
+        )?;
+        Ok(pass.probabilities)
+    }
+
+    /// The same forward pass also exposes its pre-action distribution for accuracy.
+    pub fn score_observation_with_probabilities_encoded(
+        &self,
+        profile: &BehaviourProfile,
+        observation: &GeneratorObservation,
+        legal: &LegalActionSpace,
+    ) -> Result<(ScoringLoss, [f64; ACTION_COUNT]), GeneratorError> {
+        let (stack, to_call) = observation.validated_facts(*legal)?;
+        let encoded = encoded_context_features(
+            observation.street,
+            observation.actor_position,
+            &observation.context_values,
+            &observation.context_present,
+        );
+        let pass = self.forward_features(profile, encoded, *legal)?;
+        let action = &observation.observed;
+        let probability = pass.probabilities[usize::from(action_id(action.kind))];
+        if !probability.is_finite() || probability <= 0.0 {
+            return Err(GeneratorError::InvalidProbabilityMass);
+        }
+        let action_loss = -probability.ln();
+        let amount = match action.kind {
+            ActionKind::Fold | ActionKind::Check => 0.0,
+            ActionKind::Call => to_call.min(stack),
+            ActionKind::Bet | ActionKind::Raise => {
+                stack
+                    * action
+                        .sizing
+                        .ok_or(GeneratorError::InvalidObservedWager)?
+                        .amount_over_stack_before
+            }
+        };
+        let sizing_loss = if let Some(bounds) = legal.bounds(action.kind) {
+            let index = bounds.index(amount)?;
+            let raw = self
+                .parameters
+                .sizing
+                .forward(&sizing_input(&pass.state, action.kind));
+            sizing_objective(bounds, index, &raw, None)?
+        } else {
+            0.0
+        };
+        let timing_loss = if let Some(ms) = action.decision_time_ms {
+            let fraction = f64::from(amount / stack);
+            let raw =
+                self.parameters
+                    .timing
+                    .forward(&timing_input(&pass.state, action.kind, fraction));
+            let sigma = softplus(raw[1]) + MIN_TIMING_SCALE;
+            let residual = raw[0] - f64::from(ms).ln_1p();
+            0.5 * (residual / sigma).powi(2) + sigma.ln() + 0.5 * (2.0 * PI).ln()
+        } else {
+            0.0
+        };
+        let total = action_loss + sizing_loss + timing_loss;
+        if !total.is_finite() {
+            return Err(GeneratorError::NonFiniteGradient);
+        }
+        Ok((
+            ScoringLoss {
+                total,
+                action: action_loss,
+                sizing: sizing_loss,
+                timing: timing_loss,
+            },
+            pass.probabilities,
+        ))
     }
 
     /// Canonical encoded pre-action probabilities, without reading the target response.
@@ -1645,6 +2629,7 @@ pub enum GeneratorError {
     OptimizerModelMismatch,
     BatchModelChanged,
     BatchCountOverflow,
+    InvalidBatchWeight,
     EmptyBatch,
 }
 impl fmt::Display for GeneratorError {
@@ -1654,12 +2639,184 @@ impl fmt::Display for GeneratorError {
 }
 impl std::error::Error for GeneratorError {}
 
+// Exact sizing diagnostics; never used by training.
+impl NeuralBehaviourGenerator {
+    /// Extract the observed wager on the exact legal grid without model inference.
+    pub(crate) fn sizing_reference_observation(
+        observation: &GeneratorObservation,
+        legal: &LegalActionSpace,
+    ) -> Result<Value, GeneratorError> {
+        let (stack, _) = observation.validated_facts(*legal)?;
+        let kind = observation.observed.kind;
+        let bounds = legal
+            .bounds(kind)
+            .ok_or(GeneratorError::IllegalObservedAction)?;
+        let sizing = observation
+            .observed
+            .sizing
+            .ok_or(GeneratorError::InvalidObservedWager)?;
+        let actual = bounds.index(stack * sizing.amount_over_stack_before)?;
+        let grid = BbSizingGrid::new(bounds)?;
+        Ok(json!({
+            "street": format!("{:?}", observation.street),
+            "action": format!("{:?}", kind),
+            "actual_chips": bounds.chips(actual),
+            "chip_unit": bounds.chip_unit,
+            "big_blind_chips": bounds.big_blind_chips,
+            "min_chips": bounds.min_added_chips,
+            "max_chips": bounds.max_added_chips,
+            "observed_allin": actual == grid.ticks,
+            "bb_ordinary_bins": grid.count,
+            "actual_bb_bin": (actual < grid.ticks).then(|| BbSizingGrid::bin(bounds, actual).to_string()),
+            "sizing_measure": "bb_nearest_0.1_cubic_spline_plus_allin_atom",
+        }))
+    }
+
+    pub(crate) fn sizing_diagnostic_row(
+        &self,
+        profile: &BehaviourProfile,
+        observation: &GeneratorObservation,
+        legal: &LegalActionSpace,
+    ) -> Result<Value, GeneratorError> {
+        let (stack, _) = observation.validated_facts(*legal)?;
+        let kind = observation.observed.kind;
+        let bounds = legal
+            .bounds(kind)
+            .ok_or(GeneratorError::IllegalObservedAction)?;
+        let sizing = observation
+            .observed
+            .sizing
+            .ok_or(GeneratorError::InvalidObservedWager)?;
+        let actual = bounds.index(stack * sizing.amount_over_stack_before)?;
+        let count = bounds.ticks()?;
+        let pot = observation.context_values[0];
+        let pot_chips = f64::from(pot) * bounds.big_blind_chips as f64;
+        let grid = BbSizingGrid::new(bounds)?;
+        let encoded = encoded_context_features(
+            observation.street,
+            observation.actor_position,
+            &observation.context_values,
+            &observation.context_present,
+        );
+        let pass = self.forward_features(profile, encoded, *legal)?;
+        let raw = self
+            .parameters
+            .sizing
+            .forward(&sizing_input(&pass.state, kind));
+        let loss = sizing_objective(bounds, actual, &raw, None)?;
+        let atom = if count == 0 { 1.0 } else { sigmoid(raw[0]) };
+        let log_atom = if count == 0 {
+            0.0
+        } else {
+            -sizing_softplus(-raw[0])
+        };
+        let log_nonatom = -sizing_softplus(raw[0]);
+        let shape = if grid.count > 1 {
+            Some(SizingShape::new(grid, &raw)?)
+        } else {
+            None
+        };
+        let p_min_bb_bin_given_nonallin = if grid.count == 0 {
+            None
+        } else if let Some(s) = &shape {
+            Some(s.log_probability(0)?.exp())
+        } else {
+            Some(1.0)
+        };
+        let mut best = count;
+        let mut best_log = log_atom;
+        let mut nonallin_best: Option<(usize, f64)> = None;
+        let mut cumulative = 0.0;
+        let mut crps = if grid.count > 0 {
+            // The actual amount can be below the first executable bin centre.
+            (bounds.chips(grid.representative(0)?) - bounds.chips(actual)).max(0) as f64 / pot_chips
+        } else {
+            0.0
+        };
+        let mut shape_nll = None;
+        let mut median = count;
+        let mut median_found = false;
+        let mut close10_mass = 0.0;
+        let mut close25_mass = 0.0;
+        let mut add_tolerance = |index: usize, mass: f64| {
+            let distance =
+                (bounds.chips(index) - bounds.chips(actual)).unsigned_abs() as f64 / pot_chips;
+            if distance <= 0.1 {
+                close10_mass += mass;
+            }
+            if distance <= 0.25 {
+                close25_mass += mass;
+            }
+        };
+        for position in 0..grid.count {
+            let i = grid.representative(position)?;
+            let log_shape = match &shape {
+                Some(s) => s.log_probability(position)?,
+                None => 0.0,
+            };
+            let log_mass = log_nonatom + log_shape;
+            if log_mass > best_log || (log_mass == best_log && i < best) {
+                best = i;
+                best_log = log_mass;
+            }
+            if nonallin_best.is_none_or(|(_, old)| log_shape > old) {
+                nonallin_best = Some((i, log_shape));
+            }
+            if actual < count && grid.position(actual)? == position {
+                shape_nll = Some(-log_shape);
+            }
+            let mass = log_mass.exp();
+            add_tolerance(i, mass);
+            cumulative += mass;
+            if !median_found && cumulative >= 0.5 {
+                median = i;
+                median_found = true;
+            }
+            let next = if position + 1 == grid.count {
+                count
+            } else {
+                grid.representative(position + 1)?
+            };
+            let lo = bounds.chips(i);
+            let hi = bounds.chips(next);
+            let split = bounds.chips(actual).clamp(lo, hi);
+            crps += (split - lo) as f64 / pot_chips * cumulative.powi(2)
+                + (hi - split) as f64 / pot_chips * (cumulative - 1.0).powi(2);
+        }
+        add_tolerance(count, atom);
+        if (cumulative + atom - 1.0).abs() > 1e-8 || !crps.is_finite() {
+            return Err(GeneratorError::InvalidProbabilityMass);
+        }
+        Ok(json!({
+            "street":format!("{:?}", observation.street), "action":format!("{:?}", kind),
+            "legal_choices":count+1, "nonallin_choices":count,
+            "actual_chips":bounds.chips(actual), "map_chips":bounds.chips(best),
+            "median_chips":bounds.chips(median), "chip_unit":bounds.chip_unit,
+            "big_blind_chips":bounds.big_blind_chips, "min_chips":bounds.min_added_chips,
+            "max_chips":bounds.max_added_chips, "pot_bb":pot,
+            "observed_bb":bounds.chips(actual) as f64 / bounds.big_blind_chips as f64,
+            "map_bb":bounds.chips(best) as f64 / bounds.big_blind_chips as f64,
+            "observed_allin":actual==count, "map_allin":best==count,
+            "sizing_measure":"bb_nearest_0.1_cubic_spline_plus_allin_atom",
+            "bb_ordinary_bins":grid.count,
+            "actual_bb_bin":(actual < count).then(|| BbSizingGrid::bin(bounds, actual).to_string()),
+            "map_bb_bin":(best < count).then(|| BbSizingGrid::bin(bounds, best).to_string()),
+            "p_min_bb_bin_given_nonallin":p_min_bb_bin_given_nonallin,
+            "p_allin":atom, "nll":loss, "uniform_nll":((grid.count+1) as f64).ln(),
+            "p_actual":(-loss).exp(), "p_map":best_log.exp(),
+            "shape_nll":shape_nll, "nonallin_map_chips":nonallin_best.map(|(i,_)| bounds.chips(i)),
+            "crps_over_pot":crps, "mass_within_10pct_pot":close10_mass,
+            "mass_within_25pct_pot":close25_mass,
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::behavioural::{PlayerState, PlayerStatus, Position, Street};
 
-    fn ctx() -> DecisionContext {
+    pub(super) fn ctx() -> DecisionContext {
         DecisionContext {
             street: Street::Flop,
             actor_position: Position::Button,
@@ -1694,7 +2851,7 @@ mod tests {
             preflop_last_aggressor_position: None,
         }
     }
-    fn legal() -> LegalActionSpace {
+    pub(super) fn legal() -> LegalActionSpace {
         LegalActionSpace {
             fold: false,
             check: true,
@@ -1708,16 +2865,16 @@ mod tests {
             raise: None,
         }
     }
-    fn model() -> NeuralBehaviourGenerator {
+    pub(super) fn model() -> NeuralBehaviourGenerator {
         NeuralBehaviourGenerator::initialize(BehaviourLatentConfig::new(2).unwrap(), 8, 42).unwrap()
     }
-    fn profile() -> BehaviourProfile {
+    pub(super) fn profile() -> BehaviourProfile {
         BehaviourLatentConfig::new(2)
             .unwrap()
             .profile(vec![0.0, 0.0])
             .unwrap()
     }
-    fn observed_bet(amount: f32) -> ObservedAction {
+    pub(super) fn observed_bet(amount: f32) -> ObservedAction {
         ObservedAction::from_exact(
             &ctx(),
             ExactAction {
@@ -1729,6 +2886,239 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn forward_only_scoring_matches_nll_adaptation_components() {
+        let context = ctx();
+        let (context_values, context_present) = encode_context(&context);
+        let observation = GeneratorObservation {
+            street: context.street,
+            actor_position: context.actor_position,
+            context_values,
+            context_present,
+            observed: observed_bet(5.0),
+        };
+        let g = model();
+        let score = g
+            .score_observation_encoded(&profile(), &observation, &legal())
+            .unwrap();
+        let with_gradients = g
+            .evaluate_observation_encoded(&profile(), &observation, &legal())
+            .unwrap();
+        for (a, b) in [
+            (score.total, with_gradients.total),
+            (score.action, with_gradients.action),
+            (score.sizing, with_gradients.sizing),
+            (score.timing, with_gradients.timing),
+        ] {
+            assert!((a - b).abs() < 1e-12, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn predictive_action_scores_use_all_legal_actions_and_not_observed_action() {
+        let context = ctx();
+        let (context_values, context_present) = encode_context(&context);
+        let mut observation = GeneratorObservation {
+            street: context.street,
+            actor_position: context.actor_position,
+            context_values,
+            context_present,
+            observed: observed_bet(5.0),
+        };
+        let g = model();
+        let z = profile();
+        let scores = g
+            .predictive_action_scores_encoded(&z, &observation, &legal())
+            .unwrap();
+        assert_eq!(scores.len(), 2); // Check, Bet, in action code order.
+        assert!((scores.iter().map(|(p, _)| p).sum::<f64>() - 1.0).abs() < 1e-12);
+        for i in 0..2 {
+            assert!(scores.iter().map(|(p, v)| p * v[i]).sum::<f64>().abs() < 1e-12);
+            let mut plus = z.as_slice().to_vec();
+            let mut minus = plus.clone();
+            plus[i] += 0.001;
+            minus[i] -= 0.001;
+            let width = f64::from(plus[i]) - f64::from(minus[i]);
+            let plus = g.latent_config().profile(plus).unwrap();
+            let minus = g.latent_config().profile(minus).unwrap();
+            let p = g.predict(&plus, &context, &legal()).unwrap();
+            let m = g.predict(&minus, &context, &legal()).unwrap();
+            for (slot, kind) in [ActionKind::Check, ActionKind::Bet].into_iter().enumerate() {
+                let numeric =
+                    (p.action_probability(kind).ln() - m.action_probability(kind).ln()) / width;
+                assert!((numeric - scores[slot].1[i]).abs() < 1e-5);
+            }
+        }
+        observation.observed = ObservedAction::from_exact(
+            &context,
+            ExactAction {
+                kind: ActionKind::Check,
+                is_all_in: false,
+                amount_added_bb: 0.0,
+                highest_bet_after_bb: 0.0,
+                decision_time_ms: Some(900),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            scores,
+            g.predictive_action_scores_encoded(&z, &observation, &legal())
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn diagnostic_component_derivatives_match_joint_and_finite_differences() {
+        let context = ctx();
+        let (context_values, context_present) = encode_context(&context);
+        let observation = GeneratorObservation {
+            street: context.street,
+            actor_position: context.actor_position,
+            context_values,
+            context_present,
+            observed: observed_bet(5.0),
+        };
+        let g = model();
+        let z = profile();
+        let parts = g
+            .diagnostic_component_gradients(&z, &observation, &legal())
+            .unwrap();
+        let full = g
+            .evaluate_observation_encoded(&z, &observation, &legal())
+            .unwrap();
+        let (action, action_grad) = g
+            .diagnostic_action_gradient(&z, &observation, &legal())
+            .unwrap();
+        assert_eq!(action, full.action);
+        assert_eq!(action_grad, parts[0]);
+        for (i, &joint) in full.latent_gradient.iter().enumerate() {
+            let sum = parts.iter().map(|v| v[i]).sum::<f64>();
+            assert!((sum - f64::from(joint)).abs() <= 1e-6 * (1.0 + sum.abs()));
+            let mut plus = z.as_slice().to_vec();
+            let mut minus = plus.clone();
+            plus[i] += 0.001;
+            minus[i] -= 0.001;
+            let width = f64::from(plus[i]) - f64::from(minus[i]);
+            let plus = g.latent_config().profile(plus).unwrap();
+            let minus = g.latent_config().profile(minus).unwrap();
+            let a = g
+                .score_observation_encoded(&plus, &observation, &legal())
+                .unwrap();
+            let b = g
+                .score_observation_encoded(&minus, &observation, &legal())
+                .unwrap();
+            for (j, (hi, lo)) in [
+                (a.action, b.action),
+                (a.sizing, b.sizing),
+                (a.timing, b.timing),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let numeric = (hi - lo) / width;
+                assert!((numeric - parts[j][i]).abs() <= 1e-3 * (1.0 + numeric.abs()));
+            }
+        }
+    }
+
+    #[test]
+    fn openblas_dense_matches_scalar_reference() {
+        let layer =
+            DenseLayer::new(3, 2, vec![0.1, -0.2, 0.3, 0.4, -0.5, 0.6], vec![0.25, -0.5]).unwrap();
+        let input = [0.7, 1.2, -0.9];
+        let delta = [0.3, -0.8];
+        let expected = layer
+            .weights()
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(layer.biases())
+            .map(|(row, &b)| {
+                row.iter()
+                    .zip(input)
+                    .fold(f64::from(b), |sum, (&w, x)| sum + f64::from(w) * x)
+            })
+            .collect::<Vec<_>>();
+        for (a, b) in layer.forward(&input).iter().zip(expected) {
+            assert!((a - b).abs() < 1e-12);
+        }
+        let mut gradients = LayerGradients::new(&layer);
+        let actual = layer.backward(&input, &delta, Some(&mut gradients));
+        for (i, (&value, &x)) in actual.iter().zip(&input).enumerate() {
+            let expected = delta
+                .iter()
+                .enumerate()
+                .map(|(j, &d)| d * f64::from(layer.weights()[j * 3 + i]))
+                .sum::<f64>();
+            assert!((value - expected).abs() < 1e-12);
+            for (j, &d) in delta.iter().enumerate() {
+                assert!((gradients.weights[j * 3 + i] - d * x).abs() < 1e-12);
+            }
+        }
+        let mut products = LayerProducts::default();
+        products.record(&input, &delta).unwrap();
+        products.record(&[1.0, 2.0, 3.0], &[0.5, 0.25]).unwrap();
+        let mut sum = LayerGradients::new(&layer);
+        products.add_to(&layer, &mut sum).unwrap();
+        for (j, (&d, d2)) in delta.iter().zip([0.5, 0.25]).enumerate() {
+            for (i, (&x, x2)) in input.iter().zip([1.0, 2.0, 3.0]).enumerate() {
+                let expected = d * x + d2 * x2;
+                assert!((sum.weights[j * 3 + i] - expected).abs() < 1e-12);
+            }
+        }
+        assert!((sum.bias[0] - 0.8).abs() < 1e-12);
+        assert!((sum.bias[1] + 0.55).abs() < 1e-12);
+    }
+
+    #[test]
+    fn latent_only_backprop_matches_full_gradient_exactly() {
+        let context = ctx();
+        let (context_values, context_present) = encode_context(&context);
+        let g = model();
+        for amount in [0.0, 5.0, 80.0] {
+            let observed = if amount == 0.0 {
+                ObservedAction::from_exact(
+                    &context,
+                    ExactAction {
+                        kind: ActionKind::Check,
+                        is_all_in: false,
+                        amount_added_bb: 0.0,
+                        highest_bet_after_bb: 0.0,
+                        decision_time_ms: Some(600),
+                    },
+                )
+                .unwrap()
+            } else {
+                observed_bet(amount)
+            };
+            for timing in [None, Some(600), Some(30_000)] {
+                let mut observed = observed.clone();
+                observed.decision_time_ms = timing;
+                let observation = GeneratorObservation {
+                    street: context.street,
+                    actor_position: context.actor_position,
+                    context_values,
+                    context_present,
+                    observed,
+                };
+                let mut gradients = Gradients::new(&g.parameters);
+                let full = backprop_encoded(
+                    &g,
+                    &profile(),
+                    &observation,
+                    legal(),
+                    Some(&mut gradients),
+                    None,
+                )
+                .unwrap();
+                let latent = g
+                    .evaluate_observation_encoded(&profile(), &observation, &legal())
+                    .unwrap();
+                assert_eq!(full, latent);
+            }
+        }
     }
 
     #[test]
@@ -1752,6 +3142,131 @@ mod tests {
         assert!((result.total - avg.total).abs() < 1e-12);
         assert_eq!(adam.steps(), 1);
         assert_ne!(*generator.parameters(), original);
+    }
+
+    #[test]
+    fn owned_snapshot_accumulation_matches_checked_accumulation() {
+        let context = ctx();
+        let (context_values, context_present) = encode_context(&context);
+        let mut g = model();
+        let mut expected_g = g.clone();
+        let mut opt = Adam::new(&g, 0.001).unwrap();
+        let mut expected_opt = opt.clone();
+        let mut batch = GeneratorGradientBatch::new(&g);
+        let mut expected = GeneratorGradientBatch::new(&expected_g);
+        for amount in [5.0, 7.0, 80.0] {
+            let observation = GeneratorObservation {
+                street: context.street,
+                actor_position: context.actor_position,
+                context_values,
+                context_present,
+                observed: observed_bet(amount),
+            };
+            assert_eq!(
+                batch
+                    .accumulate_snapshot_encoded(&profile(), &observation, &legal())
+                    .unwrap(),
+                expected
+                    .accumulate_encoded(&expected_g, &profile(), &observation, &legal())
+                    .unwrap()
+            );
+        }
+        let a = batch.averaged_gradients().unwrap();
+        let b = expected.averaged_gradients().unwrap();
+        for (a, b) in [
+            (&a.state, &b.state),
+            (&a.action, &b.action),
+            (&a.sizing, &b.sizing),
+            (&a.timing, &b.timing),
+        ] {
+            for (&a, &b) in a
+                .weights
+                .iter()
+                .chain(&a.bias)
+                .zip(b.weights.iter().chain(&b.bias))
+            {
+                assert!((a - b).abs() <= 1e-12 * (1.0 + a.abs().max(b.abs())));
+            }
+        }
+        assert_eq!(
+            opt.apply_batch(&mut g, batch).unwrap(),
+            expected_opt.apply_batch(&mut expected_g, expected).unwrap()
+        );
+        for (a, b) in [
+            (&g.parameters.state, &expected_g.parameters.state),
+            (&g.parameters.action, &expected_g.parameters.action),
+            (&g.parameters.sizing, &expected_g.parameters.sizing),
+            (&g.parameters.timing, &expected_g.parameters.timing),
+        ] {
+            for (&a, &b) in a
+                .weights()
+                .iter()
+                .chain(a.biases())
+                .zip(b.weights().iter().chain(b.biases()))
+            {
+                assert!((a - b).abs() <= 1e-6 * (1.0 + a.abs().max(b.abs())));
+            }
+            assert!(
+                a.weights
+                    .iter()
+                    .zip(&a.weights_f64)
+                    .all(|(&w, &cached)| f64::from(w) == cached)
+            );
+        }
+        assert_eq!(opt.steps(), expected_opt.steps());
+    }
+
+    #[test]
+    fn weighted_batch_matches_repeated_observations() {
+        let generator = model();
+        let mut weighted = GeneratorGradientBatch::new(&generator);
+        let mut repeated = GeneratorGradientBatch::new(&generator);
+        for (amount, weight) in [(5.0, 2), (7.0, 1)] {
+            let (loss, gradients) = loss_gradients(
+                &generator,
+                &profile(),
+                &ctx(),
+                legal(),
+                &observed_bet(amount),
+            )
+            .unwrap();
+            weighted
+                .add_loss_gradients(loss.clone(), gradients.clone(), f64::from(weight))
+                .unwrap();
+            for _ in 0..weight {
+                repeated
+                    .add_loss_gradients(loss.clone(), gradients.clone(), 1.0)
+                    .unwrap();
+            }
+        }
+        assert_eq!(weighted.len(), 2);
+        let a = weighted.mean_loss().unwrap();
+        let b = repeated.mean_loss().unwrap();
+        assert!((a.total - b.total).abs() < 1e-12);
+        let a = weighted.averaged_gradients().unwrap();
+        let b = repeated.averaged_gradients().unwrap();
+        for (a, b) in [
+            (&a.state, &b.state),
+            (&a.action, &b.action),
+            (&a.sizing, &b.sizing),
+            (&a.timing, &b.timing),
+        ] {
+            assert!(
+                a.weights
+                    .iter()
+                    .chain(&a.bias)
+                    .zip(b.weights.iter().chain(&b.bias))
+                    .all(|(x, y)| (x - y).abs() < 1e-12)
+            );
+        }
+        let (loss, gradients) =
+            loss_gradients(&generator, &profile(), &ctx(), legal(), &observed_bet(5.0)).unwrap();
+        let before = weighted.mean_loss().unwrap();
+        assert!(matches!(
+            weighted.add_loss_gradients(loss, gradients, 0.0),
+            Err(GeneratorError::InvalidBatchWeight)
+        ));
+        assert_eq!(weighted.mean_loss().unwrap(), before);
     }
 
     #[test]
@@ -1870,24 +3385,429 @@ mod tests {
         assert_eq!(fold.sizing, None);
     }
 
+    fn sizing_test_raw() -> Vec<f64> {
+        // Nonzero arbitrary coefficients for gradient tests, not initialisation.
+        vec![-2.0, -0.3, 0.7, -0.9, 0.8, -0.55, 0.6, 0.4, -0.6, 0.9]
+    }
+
     #[test]
     fn finite_differences_verify_sizing_gradients() {
-        let bounds = legal().bet.unwrap();
-        let raw = [0.2, -0.4, 0.1];
-        let (_, grad) = sizing_nll(bounds, 17, &raw).unwrap();
-        for j in 0..3 {
-            let mut plus = raw;
-            let mut minus = raw;
-            plus[j] += 1e-5;
-            minus[j] -= 1e-5;
-            let numeric = (sizing_nll(bounds, 17, &plus).unwrap().0
-                - sizing_nll(bounds, 17, &minus).unwrap().0)
-                / 2e-5;
-            assert!(
-                (numeric - grad[j]).abs() < 1e-5,
-                "{j}: {numeric} vs {}",
-                grad[j]
+        let raw = sizing_test_raw();
+        for bounds in [
+            WagerBounds {
+                min_added_chips: 11,
+                max_added_chips: 187,
+                chip_unit: 1,
+                big_blind_chips: 100,
+            },
+            WagerBounds {
+                min_added_chips: 10,
+                max_added_chips: 157,
+                chip_unit: 5,
+                big_blind_chips: 10,
+            },
+        ] {
+            let count = bounds.ticks().unwrap();
+            for i in [0, 17, count - 1, count] {
+                let (_, grad) = sizing_nll(bounds, i, &raw).unwrap();
+                for j in 0..raw.len() {
+                    let mut plus = raw.clone();
+                    let mut minus = raw.clone();
+                    plus[j] += 1e-5;
+                    minus[j] -= 1e-5;
+                    let numeric = (sizing_nll(bounds, i, &plus).unwrap().0
+                        - sizing_nll(bounds, i, &minus).unwrap().0)
+                        / 2e-5;
+                    assert!(
+                        (numeric - grad[j]).abs() < 1e-5,
+                        "{i}:{j}: {numeric} vs {}",
+                        grad[j]
+                    );
+                }
+            }
+        }
+    }
+
+    // Independent dense Cox-de Boor recursion, used only in tests.
+    fn direct_basis(i: usize, degree: usize, k: usize, x: f64) -> f64 {
+        let knot = |j: usize| j.saturating_sub(3).min(k - 3) as f64;
+        if degree == 0 {
+            return if knot(i) <= x && x < knot(i + 1) {
+                1.0
+            } else {
+                0.0
+            };
+        }
+        let left = knot(i + degree) - knot(i);
+        let right = knot(i + degree + 1) - knot(i + 1);
+        let a = if left > 0.0 {
+            (x - knot(i)) / left * direct_basis(i, degree - 1, k, x)
+        } else {
+            0.0
+        };
+        let b = if right > 0.0 {
+            (knot(i + degree + 1) - x) / right * direct_basis(i + 1, degree - 1, k, x)
+        } else {
+            0.0
+        };
+        a + b
+    }
+
+    #[test]
+    fn cubic_scorer_matches_dense_reference() {
+        let raw = sizing_test_raw();
+        let bounds = WagerBounds {
+            min_added_chips: 10,
+            max_added_chips: 60_000,
+            chip_unit: 1,
+            big_blind_chips: 100,
+        };
+        let grid = BbSizingGrid::new(bounds).unwrap();
+        let shape = SizingShape::new(grid, &raw).unwrap();
+        let k = sizing_width(&raw).unwrap();
+        let scores: Vec<f64> = (0..grid.count)
+            .map(|j| {
+                let x = spline_coordinate(grid, j, k);
+                let row = shape.basis[j];
+                assert!((row.weights.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+                assert!(row.weights.iter().all(|w| *w >= 0.0));
+                let mut score = 0.0;
+                for i in 0..k {
+                    let expected = if x == (k - 3) as f64 {
+                        if i == k - 1 { 1.0 } else { 0.0 }
+                    } else {
+                        direct_basis(i, 3, k, x)
+                    };
+                    let actual = if (row.first..row.first + 4).contains(&i) {
+                        row.weights[i - row.first]
+                    } else {
+                        0.0
+                    };
+                    assert!((actual - expected).abs() < 1e-12);
+                    score += expected * raw[1 + i];
+                }
+                score
+            })
+            .collect();
+        let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let log_sum = scores.iter().map(|x| (x - max).exp()).sum::<f64>().ln();
+        for (i, score) in scores.iter().enumerate() {
+            assert!((shape.log_probability(i).unwrap() - (score - max - log_sum)).abs() < 1e-10);
+        }
+    }
+
+    #[test]
+    fn shared_scorer_is_normalized_and_sampler_matches_bb_bins() {
+        let raw = sizing_test_raw();
+        for bounds in [
+            legal().bet.unwrap(),
+            WagerBounds {
+                min_added_chips: 11,
+                max_added_chips: 187,
+                chip_unit: 1,
+                big_blind_chips: 100,
+            },
+            WagerBounds {
+                min_added_chips: 10,
+                max_added_chips: 157,
+                chip_unit: 5,
+                big_blind_chips: 10,
+            },
+            WagerBounds {
+                min_added_chips: 10,
+                max_added_chips: 12,
+                chip_unit: 5,
+                big_blind_chips: 10,
+            },
+            WagerBounds {
+                min_added_chips: 10,
+                max_added_chips: 15,
+                chip_unit: 1,
+                big_blind_chips: 100,
+            },
+            WagerBounds {
+                min_added_chips: 10,
+                max_added_chips: 10,
+                chip_unit: 5,
+                big_blind_chips: 10,
+            },
+        ] {
+            let grid = BbSizingGrid::new(bounds).unwrap();
+            let count = bounds.ticks().unwrap();
+            let mut mass = (-sizing_nll(bounds, count, &raw).unwrap().0).exp();
+            let mut conditional_cdf = 0.0;
+            for position in 0..grid.count {
+                let i = grid.representative(position).unwrap();
+                let p = (-sizing_nll(bounds, i, &raw).unwrap().0).exp();
+                mass += p;
+                let q = p / sigmoid(-raw[0]);
+                let u = conditional_cdf + q * 0.5;
+                assert_eq!(
+                    bounds
+                        .index(sample_wager(bounds, &raw, u, 0.999).unwrap())
+                        .unwrap(),
+                    i
+                );
+                conditional_cdf += q;
+            }
+            for i in 0..count {
+                let position = grid.position(i).unwrap();
+                let representative = grid.representative(position).unwrap();
+                assert_eq!(
+                    BbSizingGrid::bin(bounds, representative),
+                    BbSizingGrid::bin(bounds, i)
+                );
+                let centre = grid.bin_at(position) * i128::from(bounds.big_blind_chips);
+                let distance = |tick| (10 * i128::from(bounds.chips(tick)) - centre).abs();
+                assert!(distance(representative) <= distance(i));
+                assert_eq!(
+                    sizing_nll(bounds, i, &raw).unwrap(),
+                    sizing_nll(bounds, representative, &raw).unwrap()
+                );
+            }
+            assert!((mass - 1.0).abs() < 1e-10, "{mass}");
+            assert_eq!(
+                bounds
+                    .index(sample_wager(bounds, &raw, 0.5, 0.0).unwrap())
+                    .unwrap(),
+                count
             );
+        }
+    }
+
+    #[test]
+    fn sizing_is_invariant_to_currency_and_finer_chip_resolution() {
+        let raw = sizing_test_raw();
+        let a = WagerBounds {
+            min_added_chips: 10,
+            max_added_chips: 200,
+            chip_unit: 1,
+            big_blind_chips: 10,
+        };
+        let b = WagerBounds {
+            min_added_chips: 100,
+            max_added_chips: 2000,
+            chip_unit: 10,
+            big_blind_chips: 100,
+        };
+        let c = WagerBounds {
+            max_added_chips: 1995,
+            chip_unit: 1,
+            ..b
+        };
+        let ga = BbSizingGrid::new(a).unwrap();
+        let gb = BbSizingGrid::new(b).unwrap();
+        // c has the same occupied ordinary bins, even though its final chip is off-grid.
+        let gc = BbSizingGrid::new(c).unwrap();
+        assert_eq!(ga.count, gb.count);
+        assert_eq!(ga.count, gc.count);
+        for position in 0..ga.count {
+            let ia = ga.representative(position).unwrap();
+            let ib = gb.representative(position).unwrap();
+            let ic = gc.representative(position).unwrap();
+            let x = sizing_nll(a, ia, &raw).unwrap();
+            assert_eq!(x, sizing_nll(b, ib, &raw).unwrap());
+            assert_eq!(x, sizing_nll(c, ic, &raw).unwrap());
+        }
+        assert_eq!(
+            sizing_nll(a, ga.ticks, &raw).unwrap(),
+            sizing_nll(b, gb.ticks, &raw).unwrap()
+        );
+    }
+
+    #[test]
+    fn cubic_scorer_can_form_two_separate_peaks() {
+        let bounds = WagerBounds {
+            min_added_chips: 1,
+            max_added_chips: 1200,
+            chip_unit: 1,
+            big_blind_chips: 100,
+        };
+        let grid = BbSizingGrid::new(bounds).unwrap();
+        let mut raw = vec![0.0; sizing_outputs(8)];
+        raw[0] = -2.0;
+        raw[1 + 5] = 40.0;
+        raw[1 + 17] = 40.0;
+        let shape = SizingShape::new(grid, &raw).unwrap();
+        let k = sizing_width(&raw).unwrap();
+        let nearest = |x: f64| {
+            (0..grid.count)
+                .min_by(|&a, &b| {
+                    (spline_coordinate(grid, a, k) - x)
+                        .abs()
+                        .total_cmp(&(spline_coordinate(grid, b, k) - x).abs())
+                })
+                .unwrap()
+        };
+        let peak1 = nearest(4.0);
+        let peak2 = nearest(16.0);
+        let valley = nearest(10.0);
+        assert!(peak1 < valley && valley < peak2);
+        assert!(shape.log_probs[peak1] > shape.log_probs[valley] + 10.0);
+        assert!(shape.log_probs[peak2] > shape.log_probs[valley] + 10.0);
+    }
+
+    #[test]
+    fn crps_matches_energy_identity_and_finite_differences() {
+        let raw = [0.3, -0.4, 0.7, 0.2, 1.1, -0.6, 0.9];
+        for bounds in [
+            WagerBounds {
+                min_added_chips: 13,
+                max_added_chips: 117,
+                chip_unit: 1,
+                big_blind_chips: 100,
+            },
+            WagerBounds {
+                min_added_chips: 2,
+                max_added_chips: 19,
+                chip_unit: 3,
+                big_blind_chips: 10,
+            },
+            WagerBounds {
+                min_added_chips: 10,
+                max_added_chips: 11,
+                chip_unit: 1,
+                big_blind_chips: 100,
+            },
+            WagerBounds {
+                min_added_chips: 10,
+                max_added_chips: 10,
+                chip_unit: 1,
+                big_blind_chips: 100,
+            },
+        ] {
+            let grid = BbSizingGrid::new(bounds).unwrap();
+            let mut masses = Vec::new();
+            if grid.count > 0 {
+                let shape = SizingShape::new(grid, &raw).unwrap();
+                for (j, &p) in shape.log_probs.iter().enumerate() {
+                    masses.push((
+                        bounds.chips(grid.representative(j).unwrap()) as f64,
+                        sigmoid(-raw[0]) * p.exp(),
+                    ));
+                }
+            }
+            masses.push((
+                bounds.max_added_chips as f64,
+                if grid.count == 0 {
+                    1.0
+                } else {
+                    sigmoid(raw[0])
+                },
+            ));
+            let pot = 2.3;
+            for index in 0..=grid.ticks {
+                let (loss, grad) = sizing_crps(bounds, index, &raw, pot).unwrap();
+                let y = bounds.chips(index) as f64;
+                let first: f64 = masses.iter().map(|(x, p)| p * (x - y).abs()).sum();
+                let mut second = 0.0;
+                for &(x, p) in &masses {
+                    for &(z, q) in &masses {
+                        second += p * q * (x - z).abs();
+                    }
+                }
+                let expected = (first - 0.5 * second) / (pot * bounds.big_blind_chips as f64);
+                assert!((loss - expected).abs() < 1e-12);
+                for j in 0..raw.len() {
+                    let mut plus = raw;
+                    let mut minus = raw;
+                    plus[j] += 1e-5;
+                    minus[j] -= 1e-5;
+                    let numeric = (sizing_crps(bounds, index, &plus, pot).unwrap().0
+                        - sizing_crps(bounds, index, &minus, pot).unwrap().0)
+                        / 2e-5;
+                    assert!((numeric - grad[j]).abs() < 1e-7, "{numeric} vs {}", grad[j]);
+                }
+                let (half, half_grad) = sizing_crps(bounds, index, &raw, 2.0 * pot).unwrap();
+                assert!((half * 2.0 - loss).abs() < 1e-12);
+                for (a, b) in half_grad.iter().zip(&grad) {
+                    assert!((a * 2.0 - b).abs() < 1e-12);
+                }
+                let scaled = WagerBounds {
+                    min_added_chips: bounds.min_added_chips * 10,
+                    max_added_chips: bounds.max_added_chips * 10,
+                    chip_unit: bounds.chip_unit * 10,
+                    big_blind_chips: bounds.big_blind_chips * 10,
+                };
+                let (other, other_grad) = sizing_crps(scaled, index, &raw, pot).unwrap();
+                assert!((other - loss).abs() < 1e-12);
+                for (a, b) in other_grad.iter().zip(&grad) {
+                    assert!((a - b).abs() < 1e-12);
+                }
+            }
+            assert!(sizing_crps(bounds, 0, &raw, 0.0).is_err());
+        }
+    }
+
+    #[test]
+    fn training_nll_matches_diagnostic_and_adaptation() {
+        let context = ctx();
+        let (context_values, context_present) = encode_context(&context);
+        let g = model();
+        for amount in [5.0, 20.0, 80.0] {
+            let obs = GeneratorObservation {
+                street: context.street,
+                actor_position: context.actor_position,
+                context_values,
+                context_present,
+                observed: observed_bet(amount),
+            };
+            let training = loss_gradients_encoded(&g, &profile(), &obs, legal())
+                .unwrap()
+                .0;
+            let diag = g.sizing_diagnostic_row(&profile(), &obs, &legal()).unwrap();
+            let reference =
+                NeuralBehaviourGenerator::sizing_reference_observation(&obs, &legal()).unwrap();
+            for (key, value) in reference.as_object().unwrap() {
+                assert_eq!(&diag[key.as_str()], value, "mismatched sizing field {key}");
+            }
+            let nll = g
+                .evaluate_observation_encoded(&profile(), &obs, &legal())
+                .unwrap();
+            assert_eq!(training, nll);
+            assert!((training.sizing - diag["nll"].as_f64().unwrap()).abs() < 1e-12);
+            let mut batch = GeneratorGradientBatch::new(&g);
+            assert_eq!(
+                batch
+                    .accumulate_snapshot_encoded(&profile(), &obs, &legal())
+                    .unwrap(),
+                nll
+            );
+            assert_eq!(
+                batch
+                    .accumulate_encoded(&g, &profile(), &obs, &legal())
+                    .unwrap(),
+                nll
+            );
+            let raw_loss = loss_gradients(&g, &profile(), &context, legal(), &obs.observed)
+                .unwrap()
+                .0;
+            assert_eq!(raw_loss, nll);
+            let pass = g
+                .forward_features(
+                    &profile(),
+                    encoded_context_features(
+                        obs.street,
+                        obs.actor_position,
+                        &obs.context_values,
+                        &obs.context_present,
+                    ),
+                    legal(),
+                )
+                .unwrap();
+            let bounds = legal().bounds(obs.observed.kind).unwrap();
+            let stack = obs.context_values[1];
+            let index = bounds
+                .index(stack * obs.observed.sizing.unwrap().amount_over_stack_before)
+                .unwrap();
+            let raw = g
+                .parameters
+                .sizing
+                .forward(&sizing_input(&pass.state, obs.observed.kind));
+            let crps = sizing_crps(bounds, index, &raw, f64::from(obs.context_values[0]))
+                .unwrap()
+                .0;
+            assert!((crps - diag["crps_over_pot"].as_f64().unwrap()).abs() < 1e-12);
         }
     }
 
@@ -1957,7 +3877,7 @@ mod tests {
     }
 
     #[test]
-    fn parquet_features_and_live_context_have_identical_nll_and_latent_gradient() {
+    fn parquet_features_and_live_context_have_identical_objective_and_latent_gradient() {
         let game = ctx();
         let observed = observed_bet(5.0);
         let (numeric, mask) = encode_context(&game);

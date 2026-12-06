@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fmt;
 
 use super::BehaviourParquetDataset;
-use crate::behavioural::checkpoint::{dimension, exact_keys, unsigned};
+use crate::behavioural::checkpoint::{dimension, exact_keys};
 use crate::behavioural::codebook::{action_from_id, position_from_id, position_id, street_from_id};
 use crate::behavioural::{
     ActionKind, ActionSizing, CategoricalFeature, ContinuousFeature, FeaturizedHand,
@@ -38,58 +38,30 @@ where
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HierarchicalHandSplit {
-    pub first_query_hand_index: u64,
-    pub first_evaluation_hand_index: u64,
+pub struct TrainingEpisodeConfig {
     pub support_hands: usize,
     pub query_hands: usize,
-    pub evaluation_hands: usize,
 }
-impl HierarchicalHandSplit {
-    pub fn new(
-        first_query_hand_index: u64,
-        first_evaluation_hand_index: u64,
-        support_hands: usize,
-        query_hands: usize,
-        evaluation_hands: usize,
-    ) -> Result<Self, TrainingDataError> {
-        if first_evaluation_hand_index <= first_query_hand_index
-            || support_hands == 0
-            || query_hands == 0
-            || evaluation_hands == 0
-        {
+impl TrainingEpisodeConfig {
+    pub fn new(support_hands: usize, query_hands: usize) -> Result<Self, TrainingDataError> {
+        if support_hands == 0 || query_hands == 0 {
             return Err(TrainingDataError::InvalidConfiguration);
         }
         Ok(Self {
-            first_query_hand_index,
-            first_evaluation_hand_index,
             support_hands,
             query_hands,
-            evaluation_hands,
         })
     }
+
     pub(crate) fn checkpoint_value(self) -> Value {
-        json!({"first_query_hand_index":self.first_query_hand_index,
-               "first_evaluation_hand_index":self.first_evaluation_hand_index,
-               "support_hands":self.support_hands,"query_hands":self.query_hands,"evaluation_hands":self.evaluation_hands})
+        json!({"support_hands":self.support_hands,"query_hands":self.query_hands})
     }
+
     pub(crate) fn from_checkpoint(value: &Value) -> Result<Self, String> {
-        exact_keys(
-            value,
-            &[
-                "first_query_hand_index",
-                "first_evaluation_hand_index",
-                "support_hands",
-                "query_hands",
-                "evaluation_hands",
-            ],
-        )?;
+        exact_keys(value, &["support_hands", "query_hands"])?;
         Self::new(
-            unsigned(&value["first_query_hand_index"])?,
-            unsigned(&value["first_evaluation_hand_index"])?,
             dimension(&value["support_hands"])?,
             dimension(&value["query_hands"])?,
-            dimension(&value["evaluation_hands"])?,
         )
         .map_err(|e| e.to_string())
     }
@@ -98,14 +70,23 @@ impl HierarchicalHandSplit {
 #[derive(Debug, Clone)]
 pub(super) struct SubjectSample {
     pub(super) id: u64,
-    pub(super) query: Vec<FeaturizedHand>,
-    pub(super) validation: Vec<FeaturizedHand>,
+    pub(super) support: Vec<(u64, FeaturizedHand)>,
+    pub(super) query: Vec<(u64, FeaturizedHand)>,
 }
 
+/// Exhaustive deterministic, Train-only episodes for the selected subjects.
+///
+/// The first `support_hands` Train hands provide evidence. Subsequent hands
+/// appear in exactly one Query block per subject per epoch. Support is the
+/// immediately preceding history and may include earlier Query hands; it never
+/// includes the current Query or any Validation/Test hand. The last Query block
+/// can be shorter; no real decision is discarded to fill a fixed-size batch.
+/// This order follows ingestion order, NOT a verified wall-clock chronology.
 pub(super) fn sample_subjects(
     dataset: &BehaviourParquetDataset,
     selected: &[u64],
-    split: HierarchicalHandSplit,
+    partitions: &super::DatasetPartitions,
+    episode: TrainingEpisodeConfig,
 ) -> Result<Vec<SubjectSample>, TrainingDataError> {
     if selected.is_empty() {
         return Err(TrainingDataError::EmptySubjectSelection);
@@ -120,54 +101,74 @@ pub(super) fn sample_subjects(
             .subjects
             .get(&id)
             .ok_or(TrainingDataError::UnknownSubject { subject_id: id })?;
-        let mut support = Vec::new();
-        let mut query = Vec::new();
-        let mut validation = Vec::new();
-        for membership in memberships {
-            let hand = &dataset.hands[membership.hand_slot];
-            let materialized = hand.materialize(membership.subject_position);
-            if hand.hand_index < split.first_query_hand_index {
-                support.push(materialized);
-            } else if hand.hand_index < split.first_evaluation_hand_index {
-                query.push(materialized);
-            } else {
-                validation.push(materialized);
-            }
-        }
-        if support.len() < split.support_hands
-            || query.len() < split.query_hands
-            || validation.len() < split.evaluation_hands
-        {
+        let mut train = memberships
+            .iter()
+            .filter(|membership| {
+                partitions.contains_train(dataset.hands[membership.hand_slot].hand_index)
+            })
+            .collect::<Vec<_>>();
+        train.sort_unstable_by_key(|membership| dataset.hands[membership.hand_slot].hand_index);
+        let needed = episode
+            .support_hands
+            .checked_add(episode.query_hands)
+            .ok_or(TrainingDataError::CountOverflow)?;
+        if train.len() < needed {
             return Err(TrainingDataError::InsufficientPartition {
                 subject_id: id,
-                available_support: support.len(),
-                available_query: query.len(),
-                available_evaluation: validation.len(),
+                available_support: train.len().saturating_sub(episode.query_hands),
+                available_query: train.len().min(episode.query_hands),
+                available_evaluation: 0,
             });
         }
-        let support = support.split_off(support.len() - split.support_hands);
-        query.truncate(split.query_hands);
-        validation.truncate(split.evaluation_hands);
-        for (name, hands) in [
-            ("support", &support),
-            ("query", &query),
-            ("evaluation", &validation),
-        ] {
-            if !hands
+        let before = result.len();
+        let mut start = episode.support_hands;
+        while start < train.len() {
+            let end = start.saturating_add(episode.query_hands).min(train.len());
+            let support = train[start - episode.support_hands..start]
                 .iter()
-                .any(|hand| subject_decisions(hand).next().is_some())
+                .map(|membership| {
+                    let hand = &dataset.hands[membership.hand_slot];
+                    (
+                        hand.hand_index,
+                        hand.materialize(membership.subject_position),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let query = train[start..end]
+                .iter()
+                .map(|membership| {
+                    let hand = &dataset.hands[membership.hand_slot];
+                    (
+                        hand.hand_index,
+                        hand.materialize(membership.subject_position),
+                    )
+                })
+                .collect::<Vec<_>>();
+            // An empty Query contains no target (and cannot contribute a gradient).
+            // Its hands are still eligible as historical Support for the next block.
+            if query
+                .iter()
+                .any(|(_, hand)| subject_decisions(hand).next().is_some())
             {
-                return Err(TrainingDataError::NoSubjectDecisions {
-                    subject_id: id,
-                    partition: name,
-                });
+                if !support
+                    .iter()
+                    .any(|(_, hand)| subject_decisions(hand).next().is_some())
+                {
+                    return Err(TrainingDataError::NoSubjectDecisions {
+                        subject_id: id,
+                        partition: "support",
+                    });
+                }
+                result.push(SubjectSample { id, support, query });
             }
+            start = end;
         }
-        result.push(SubjectSample {
-            id,
-            query,
-            validation,
-        });
+        if result.len() == before {
+            return Err(TrainingDataError::NoSubjectDecisions {
+                subject_id: id,
+                partition: "query",
+            });
+        }
     }
     Ok(result)
 }
@@ -394,9 +395,81 @@ impl std::error::Error for TrainingDataError {}
 mod tests {
     use super::*;
     #[test]
-    fn enforces_strict_chronological_partitions() {
-        assert!(HierarchicalHandSplit::new(5, 5, 1, 1, 1).is_err());
-        assert!(HierarchicalHandSplit::new(5, 6, 1, 0, 1).is_err());
-        assert!(HierarchicalHandSplit::new(5, 6, 1, 1, 1).is_ok());
+    fn enforces_nonempty_support_query() {
+        assert!(TrainingEpisodeConfig::new(0, 1).is_err());
+        assert!(TrainingEpisodeConfig::new(1, 0).is_err());
+        assert!(TrainingEpisodeConfig::new(1, 1).is_ok());
+    }
+
+    #[test]
+    fn train_episodes_exhaust_queries_without_duplicating_them() {
+        use super::super::{DatasetPartitions, PersistedHand, SubjectMembership};
+        use crate::behavioural::{EVENT_CONTINUOUS_WIDTH, HandId, Position};
+        use crate::datasets::behaviour_parquet::BehaviourParquetDatasetSummary;
+        use std::collections::{BTreeMap, HashSet};
+        let n = 20_usize;
+        let dataset = BehaviourParquetDataset {
+            summary: BehaviourParquetDatasetSummary {
+                hands_seen: n as u64,
+                hands_written: n as u64,
+                events_written: n as u64,
+                subject_hand_rows_written: n as u64,
+                dropped_hands_missing_timing: 0,
+                dropped_hands_invalid: 0,
+            },
+            hands: (0..n)
+                .map(|i| PersistedHand {
+                    hand_id: HandId::new(format!("h{i}")),
+                    hand_index: i as u64,
+                    players_at_table: 2,
+                    sequence_indexes: vec![0],
+                    categorical_without_subject: vec![[0, 4, 2, 0]],
+                    continuous: vec![[0.0; EVENT_CONTINUOUS_WIDTH]],
+                    continuous_present: vec![[1; EVENT_CONTINUOUS_WIDTH]],
+                    decision_time_ms: vec![100],
+                })
+                .collect(),
+            subjects: BTreeMap::from([(
+                42_u64,
+                (0..n)
+                    .map(|hand_slot| SubjectMembership {
+                        hand_slot,
+                        subject_position: Position::ButtonSmallBlind,
+                    })
+                    .collect(),
+            )]),
+            event_count: n,
+            exact_legality: None,
+        };
+        let partitions = DatasetPartitions::canonical_for_test(&dataset);
+        let config = TrainingEpisodeConfig::new(3, 4).unwrap();
+        let episodes = sample_subjects(&dataset, &[42], &partitions, config).unwrap();
+        assert_eq!(episodes.len(), 3); // Train=14; Query=4+4+3
+        let mut query_ids = HashSet::new();
+        let mut query_indices = Vec::new();
+        for sample in &episodes {
+            assert_eq!(sample.id, 42);
+            assert_eq!(sample.support.len(), 3);
+            let last_support = sample.support.last().unwrap().0;
+            for (hand_index, hand) in &sample.query {
+                let id = hand.hand_id().as_str();
+                let index = id.strip_prefix('h').unwrap().parse::<u64>().unwrap();
+                assert_eq!(*hand_index, index);
+                assert!(index > last_support);
+                assert!(partitions.contains_train(index));
+                assert!(query_ids.insert(id.to_owned()), "query hand repeated");
+                query_indices.push(index);
+            }
+            for (index, _) in &sample.support {
+                assert!(partitions.contains_train(*index));
+            }
+        }
+        assert_eq!(query_indices, (3..14).collect::<Vec<u64>>());
+        assert_eq!(
+            episodes.len(),
+            sample_subjects(&dataset, &[42], &partitions, config)
+                .unwrap()
+                .len()
+        );
     }
 }
