@@ -968,6 +968,47 @@ fn replay_adaptive_blueprint_cli(args: &[String]) -> Result<(), String> {
     })
 }
 
+fn diagnose_gradient_field_cli(args: &[String]) -> Result<(), String> {
+    use lechiffre::datasets::behaviour_parquet_loader::{
+        AdaptiveBlueprintConfig, HierarchicalTrainer, VerifiedHandChronology,
+    };
+    use std::path::Path;
+
+    if args.len() != 13 {
+        return Err("usage: --diagnose-gradient-field <oracle|history|transfer> <checkpoint-7> <campaign-7> <checkpoint-4> <campaign-4> <checkpoint-5> <campaign-5> <parquet-dir> <manifest> <chronology> <new-report.jsonl>".into());
+    }
+    let start = std::time::Instant::now();
+    let mode = &args[2];
+    let model7 = HierarchicalTrainer::load_checkpoint(&args[3]).map_err(|e| e.to_string())?;
+    let model4 = HierarchicalTrainer::load_checkpoint(&args[5]).map_err(|e| e.to_string())?;
+    let model5 = HierarchicalTrainer::load_checkpoint(&args[7]).map_err(|e| e.to_string())?;
+    let config = |path: &str| {
+        AdaptiveBlueprintConfig::from_value(&configuration_object(path)?).map_err(|e| e.to_string())
+    };
+    let c7 = config(&args[4])?;
+    let c4 = config(&args[6])?;
+    let c5 = config(&args[8])?;
+    let dataset = BehaviourParquetDataset::open(&args[9]).map_err(|e| e.to_string())?;
+    let partitions = load_verified_partitions(&dataset, &args[10])?;
+    let chronology = VerifiedHandChronology::read(&args[11], &dataset, &partitions)
+        .map_err(|e| e.to_string())?;
+    commit_new_jsonl(Path::new(&args[12]), |writer| {
+        model7
+            .write_gradient_field_diagnostic(
+                [&model4, &model5],
+                [&c7, &c4, &c5],
+                &dataset,
+                &partitions,
+                &chronology,
+                mode,
+                &mut replay_provider(&dataset),
+                writer,
+                start,
+            )
+            .map_err(|e| e.to_string())
+    })
+}
+
 fn calibrate_adaptive_radius_cli(args: &[String]) -> Result<(), String> {
     use lechiffre::datasets::behaviour_parquet_loader::HierarchicalTrainer;
     use std::path::Path;
@@ -1668,6 +1709,7 @@ async fn main() {
             "--train-adaptive-blueprint" => Some(train_adaptive_blueprint_cli(&args)),
             "--calibrate-adaptive-radius" => Some(calibrate_adaptive_radius_cli(&args)),
             "--replay-adaptive-blueprint" => Some(replay_adaptive_blueprint_cli(&args)),
+            "--diagnose-gradient-field" => Some(diagnose_gradient_field_cli(&args)),
             "--resume-behavioural" => Some(resume_hierarchical(&args)),
             "--evaluate-behavioural" => Some(evaluate_hierarchical(&args)),
             "--evaluate-blueprint" => Some(evaluate_blueprint_cli(&args)),

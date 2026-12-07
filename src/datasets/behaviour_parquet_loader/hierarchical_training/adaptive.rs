@@ -9,6 +9,7 @@ use std::time::Instant;
 
 mod calibration;
 mod data;
+mod gradient_diagnostic;
 mod metrics;
 mod replay;
 pub use data::VerifiedHandChronology;
