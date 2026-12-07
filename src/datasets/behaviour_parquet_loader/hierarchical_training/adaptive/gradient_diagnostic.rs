@@ -1,5 +1,6 @@
 //! Frozen-G reference diagnostics. Oracle fits are never forecasts.
 use super::*;
+use crate::behavioural::BehaviourLatentConfig;
 use metrics::{Scores, fisher_spectrum, line};
 use replay::{ReplaySelection, ReplaySubject};
 
@@ -23,9 +24,7 @@ fn invalid(message: impl Into<String>) -> HierarchicalTrainingError {
 
 fn check_time(start: Instant) -> Result<(), HierarchicalTrainingError> {
     if start.elapsed().as_secs() >= SECONDS_LIMIT {
-        return Err(invalid(
-            "gradient diagnostic exceeded its 600-second budget",
-        ));
+        return Err(HierarchicalTrainingError::GradientDiagnosticTimeBudget);
     }
     Ok(())
 }
@@ -183,8 +182,19 @@ fn fit(
     loss: FitLoss,
     start: Instant,
 ) -> Result<Fit, HierarchicalTrainingError> {
+    fit_with_evaluator(model.latent_config(), z0, |profile| {
+        evaluate(model, profile, rows, loss, start)
+    })
+}
+
+// The actual diagnostic and quadratic test use the same numerical solver.
+fn fit_with_evaluator(
+    latent: BehaviourLatentConfig,
+    z0: &BehaviourProfile,
+    mut evaluate: impl FnMut(BehaviourProfile) -> Result<Point, HierarchicalTrainingError>,
+) -> Result<Fit, HierarchicalTrainingError> {
     let fit_start = Instant::now();
-    let mut point = evaluate(model, z0.clone(), rows, loss, start)?;
+    let mut point = evaluate(z0.clone())?;
     let initial_value = point.value;
     let initial_gradient_inf = infinity_norm(&point.gradient);
     let mut matrix = identity(z0.dimension());
@@ -228,11 +238,11 @@ fn fit(
             if raw.iter().any(|v| !v.is_finite()) {
                 break 'solve "non_finite_trial_coordinates";
             }
-            let candidate = model.latent_config().profile(raw)?;
+            let candidate = latent.profile(raw)?;
             if candidate == point.profile {
                 break 'solve "latent_numeric_resolution";
             }
-            let trial = evaluate(model, candidate, rows, loss, start)?;
+            let trial = evaluate(candidate)?;
             evaluations += 1;
             let s: Vec<f64> = trial
                 .coordinates()
@@ -430,8 +440,31 @@ struct Reference<'a> {
     probes: &'a [JointProbe],
 }
 
+fn finish_report(
+    writer: &mut impl Write,
+    mode: &str,
+    start: Instant,
+    result: Result<(), HierarchicalTrainingError>,
+) -> Result<bool, HierarchicalTrainingError> {
+    let (complete, reason) = match result {
+        Ok(()) => (true, "completed"),
+        Err(HierarchicalTrainingError::GradientDiagnosticTimeBudget) => (false, "time_budget"),
+        Err(error) => return Err(error),
+    };
+    line(
+        writer,
+        &json!({"record": "summary", "format": "lechiffre.behavioural.gradient-field-diagnostic.v1",
+        "complete": complete, "reason": reason, "mode": mode,
+        "seconds": start.elapsed().as_secs_f64(),
+        "process_peak_rss_kib": metrics::peak_rss_kib()?}),
+    )?;
+    Ok(complete)
+}
+
 impl HierarchicalTrainer {
     /// Read-only diagnostic of the three exact historical V14 reference checkpoints.
+    /// `Ok(false)` is a timed-out report containing only fully emitted records;
+    /// its summary marks it incomplete. Every other error remains an error.
     #[allow(clippy::too_many_arguments)]
     pub fn write_gradient_field_diagnostic<P: ExactLegalityProvider, W: Write>(
         &self,
@@ -444,13 +477,32 @@ impl HierarchicalTrainer {
         provider: &mut P,
         writer: &mut W,
         start: Instant,
-    ) -> Result<(), HierarchicalTrainingError> {
-        check_time(start)?;
+    ) -> Result<bool, HierarchicalTrainingError> {
         if !matches!(mode, "oracle" | "history" | "transfer") {
             return Err(invalid(
                 "diagnostic mode must be oracle, history or transfer",
             ));
         }
+        let result = self.write_gradient_field_records(
+            others, campaigns, dataset, partitions, chronology, mode, provider, writer, start,
+        );
+        finish_report(writer, mode, start, result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_gradient_field_records<P: ExactLegalityProvider, W: Write>(
+        &self,
+        others: [&Self; 2],
+        campaigns: [&AdaptiveBlueprintConfig; 3],
+        dataset: &BehaviourParquetDataset,
+        partitions: &DatasetPartitions,
+        chronology: &VerifiedHandChronology,
+        mode: &str,
+        provider: &mut P,
+        writer: &mut W,
+        start: Instant,
+    ) -> Result<(), HierarchicalTrainingError> {
+        check_time(start)?;
         let models = [self, others[0], others[1]];
         for (model, expected) in models.iter().zip(IDS) {
             if model.model_id()? != expected || model.blueprint.centre().dimension() != 32 {
@@ -564,13 +616,7 @@ impl HierarchicalTrainer {
                 ));
             }
         }
-        check_time(start)?;
-        line(
-            writer,
-            &json!({"record": "summary", "complete": true,
-            "mode": mode, "seconds": start.elapsed().as_secs_f64(),
-            "process_peak_rss_kib": metrics::peak_rss_kib()?}),
-        )
+        check_time(start)
     }
 }
 
@@ -839,7 +885,119 @@ mod tests {
     }
 
     #[test]
-    fn direct_fit_preserves_frozen_model_and_does_not_increase_objective() {
+    fn full_bfgs_converges_to_known_quadratic_minimum() {
+        let latent = BehaviourLatentConfig::new(2).unwrap();
+        let z0 = latent.profile(vec![0.0, 0.0]).unwrap();
+        // Positive definite Hessian [[4, 1], [1, 2]], unique minimum (1.25, -0.75).
+        let result = fit_with_evaluator(latent, &z0, |profile| {
+            let x = f64::from(profile.as_slice()[0]) - 1.25;
+            let y = f64::from(profile.as_slice()[1]) + 0.75;
+            Ok(Point {
+                profile,
+                value: 2.0 * x * x + x * y + y * y,
+                gradient: vec![4.0 * x + y, x + 2.0 * y],
+            })
+        })
+        .unwrap();
+        assert_eq!(result.status, "gradient_tolerance");
+        assert!(result.iterations > 0);
+        assert!(result.point.value < result.initial_value);
+        assert_ne!(result.point.profile, z0);
+        assert!(result.point.value < 1e-8);
+        assert!(infinity_norm(&result.point.gradient) <= GRADIENT_TOLERANCE);
+        for (&actual, expected) in result.point.profile.as_slice().iter().zip([1.25, -0.75]) {
+            assert!((f64::from(actual) - expected).abs() < 1e-4);
+        }
+        assert!(result.evaluations <= MAX_EVALUATIONS);
+        assert!(result.iterations <= MAX_ITERATIONS);
+    }
+
+    #[test]
+    fn summed_action_and_joint_gradients_match_finite_differences() {
+        use super::super::super::tests::{decision, trainer};
+        use crate::behavioural::{ActionKind, ActionSizing};
+        let t = trainer();
+        let model = &t.generator;
+        let mut bet = decision(800);
+        bet.0.observed.kind = ActionKind::Bet;
+        bet.0.observed.sizing = Some(ActionSizing {
+            amount_over_pot_before: 0.5,
+            amount_over_stack_before: 0.0625,
+            raise_increment_over_pot_before: None,
+        });
+        let rows = [decision(600), bet];
+        let refs = rows.iter().collect::<Vec<_>>();
+        let latent = model.latent_config();
+        let z = latent.profile(vec![0.125, -0.25, 0.375, -0.5]).unwrap();
+        let start = Instant::now();
+        for loss in [FitLoss::Joint, FitLoss::Action] {
+            let point = evaluate(model, z.clone(), &refs, loss, start).unwrap();
+            let mut independent_sum = 0.0;
+            for (obs, legal) in &rows {
+                let score = model.score_observation_encoded(&z, obs, legal).unwrap();
+                independent_sum += match loss {
+                    FitLoss::Joint => score.action + score.sizing + score.timing,
+                    FitLoss::Action => score.action,
+                };
+            }
+            assert!((point.value - independent_sum).abs() <= 1e-9 * (1.0 + independent_sum.abs()));
+            for (i, &analytic) in point.gradient.iter().enumerate() {
+                let mut plus = z.as_slice().to_vec();
+                let mut minus = plus.clone();
+                plus[i] += 0.001;
+                minus[i] -= 0.001;
+                let width = f64::from(plus[i]) - f64::from(minus[i]);
+                let hi =
+                    evaluate(model, latent.profile(plus).unwrap(), &refs, loss, start).unwrap();
+                let lo =
+                    evaluate(model, latent.profile(minus).unwrap(), &refs, loss, start).unwrap();
+                let numeric = (hi.value - lo.value) / width;
+                assert!(
+                    (analytic - numeric).abs() <= 1e-3 * (1.0 + numeric.abs()),
+                    "{} coordinate {i}: analytic={analytic}, numeric={numeric}",
+                    loss.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn timeout_footer_preserves_completed_records_and_marks_report_incomplete() {
+        let start = Instant::now() - std::time::Duration::from_secs(SECONDS_LIMIT);
+        let mut output = Vec::new();
+        line(&mut output, &json!({"record": "oracle_fit", "subject": 3})).unwrap();
+        let prefix = output.clone();
+        let result = check_time(start);
+        assert!(matches!(
+            &result,
+            Err(HierarchicalTrainingError::GradientDiagnosticTimeBudget)
+        ));
+        assert!(!finish_report(&mut output, "oracle", start, result).unwrap());
+        assert!(output.starts_with(&prefix));
+        let footer: Value = serde_json::from_slice(&output[prefix.len()..]).unwrap();
+        assert_eq!(footer["record"], "summary");
+        assert_eq!(footer["complete"], false);
+        assert_eq!(footer["reason"], "time_budget");
+        let mut failed = prefix.clone();
+        assert!(
+            finish_report(
+                &mut failed,
+                "oracle",
+                start,
+                Err(invalid("synthetic failure"))
+            )
+            .is_err()
+        );
+        assert_eq!(failed, prefix);
+        let mut complete = Vec::new();
+        assert!(finish_report(&mut complete, "oracle", Instant::now(), Ok(())).unwrap());
+        let footer: Value = serde_json::from_slice(&complete).unwrap();
+        assert_eq!(footer["complete"], true);
+        assert_eq!(footer["reason"], "completed");
+    }
+
+    #[test]
+    fn direct_fit_preserves_frozen_model_and_strictly_decreases_objective() {
         use super::super::super::tests::{decision, trainer};
         let t = trainer();
         let original = t.model_id().unwrap();
@@ -854,7 +1012,13 @@ mod tests {
                 Instant::now(),
             )
             .unwrap();
-            assert!(result.point.value <= result.initial_value);
+            assert!(result.point.value < result.initial_value);
+            assert!(result.iterations > 0);
+            assert_ne!(&result.point.profile, t.blueprint.centre());
+            assert!(result.trace.windows(2).all(|pair| {
+                pair[1]["objective_sum"].as_f64().unwrap()
+                    < pair[0]["objective_sum"].as_f64().unwrap()
+            }));
             assert!(result.evaluations <= MAX_EVALUATIONS);
             assert!(result.iterations <= MAX_ITERATIONS);
             assert_eq!(t.model_id().unwrap(), original);

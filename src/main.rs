@@ -992,7 +992,7 @@ fn diagnose_gradient_field_cli(args: &[String]) -> Result<(), String> {
     let partitions = load_verified_partitions(&dataset, &args[10])?;
     let chronology = VerifiedHandChronology::read(&args[11], &dataset, &partitions)
         .map_err(|e| e.to_string())?;
-    commit_new_jsonl(Path::new(&args[12]), |writer| {
+    let complete = commit_new_jsonl(Path::new(&args[12]), |writer| {
         model7
             .write_gradient_field_diagnostic(
                 [&model4, &model5],
@@ -1006,7 +1006,14 @@ fn diagnose_gradient_field_cli(args: &[String]) -> Result<(), String> {
                 start,
             )
             .map_err(|e| e.to_string())
-    })
+    })?;
+    if !complete {
+        return Err(format!(
+            "gradient diagnostic exceeded its 600-second budget; incomplete report published: {}",
+            args[12]
+        ));
+    }
+    Ok(())
 }
 
 fn calibrate_adaptive_radius_cli(args: &[String]) -> Result<(), String> {
@@ -1977,6 +1984,41 @@ mod hierarchical_cli_tests {
         .unwrap();
         assert!(commit_new_jsonl(&path, |_| Ok(())).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}\n");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn gradient_diagnostic_jsonl_publishes_explicit_incomplete_outcome() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!(
+            "lechiffre-gradient-diagnostic-{}.jsonl",
+            std::process::id()
+        ));
+        let complete = commit_new_jsonl(&path, |writer| {
+            writeln!(
+                writer,
+                "{}",
+                serde_json::json!({"record": "oracle_fit", "subject": 3})
+            )
+            .map_err(|e| e.to_string())?;
+            writeln!(
+                writer,
+                "{}",
+                serde_json::json!({"record": "summary", "complete": false, "reason": "time_budget"})
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(false)
+        })
+        .unwrap();
+        assert!(!complete);
+        let report = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(report.lines().count(), 2);
+        let footer: serde_json::Value =
+            serde_json::from_str(report.lines().last().unwrap()).unwrap();
+        assert_eq!(footer["complete"], false);
+        assert_eq!(footer["reason"], "time_budget");
+        assert!(commit_new_jsonl(&path, |_| Ok(())).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), report);
         std::fs::remove_file(path).unwrap();
     }
 

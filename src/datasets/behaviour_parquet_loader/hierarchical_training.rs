@@ -2978,6 +2978,7 @@ enum SizingExportPartition {
 #[derive(Debug)]
 pub enum HierarchicalTrainingError {
     InvalidAdaptiveCampaign(String),
+    GradientDiagnosticTimeBudget,
     InvalidFisherGeometry(&'static str),
     InvalidConfiguration,
     InvalidSizingExport(String),
@@ -3027,6 +3028,9 @@ impl fmt::Display for HierarchicalTrainingError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidAdaptiveCampaign(message) => write!(f, "adaptive campaign: {message}"),
+            Self::GradientDiagnosticTimeBudget => {
+                write!(f, "gradient diagnostic exceeded its 600-second budget")
+            }
             Self::InvalidSizingExport(message) => write!(f, "invalid sizing export: {message}"),
             Self::InvalidCheckpoint(message) => write!(f, "checkpoint rejected: {message}"),
             Self::CheckpointAlreadyExists(path) => {
