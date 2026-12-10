@@ -1002,6 +1002,67 @@ fn calibrate_adaptive_radius_cli(args: &[String]) -> Result<(), String> {
     })
 }
 
+fn train_locked_analyzer_cli(args: &[String]) -> Result<(), String> {
+    use lechiffre::datasets::behaviour_parquet_loader::{
+        EvaluationPartition, HierarchicalTrainer, VerifiedHandChronology,
+    };
+    if args.len() != 8 {
+        return Err("usage: --train-locked-analyzer <checkpoint-in.json> <parquet-dir> <manifest.json> <chronology.json> <epochs> <new-checkpoint.json>".into());
+    }
+    if std::path::Path::new(&args[7]).exists() {
+        return Err(format!("checkpoint already exists: {}", args[7]));
+    }
+    let epochs = args[6]
+        .parse::<usize>()
+        .map_err(|_| "invalid locked Analyzer epoch count")?;
+    if epochs == 0 {
+        return Err("locked Analyzer epoch count must be positive".into());
+    }
+    let mut trainer = HierarchicalTrainer::load_checkpoint(&args[2]).map_err(|e| e.to_string())?;
+    let dataset = BehaviourParquetDataset::open(&args[3]).map_err(|e| e.to_string())?;
+    let partitions = load_verified_partitions(&dataset, &args[4])?;
+    let chronology =
+        VerifiedHandChronology::read(&args[5], &dataset, &partitions).map_err(|e| e.to_string())?;
+    let reports = trainer
+        .train_locked_analyzer(
+            &dataset,
+            &partitions,
+            &chronology,
+            epochs,
+            &mut replay_provider(&dataset),
+        )
+        .map_err(|e| e.to_string())?;
+    for report in &reports {
+        print_hierarchical_epoch(report);
+    }
+    let report = trainer
+        .evaluate(
+            &dataset,
+            trainer.training_subjects(),
+            &partitions,
+            EvaluationPartition::Validation,
+            &mut replay_provider(&dataset),
+        )
+        .map_err(|e| e.to_string())?;
+    if report.history_hands != 0
+        || report.z0_action_accuracy != report.z1_action_accuracy
+        || report.z0_predictive_nll != report.z1_predictive_nll
+        || report.z0_components != report.z1_components
+    {
+        return Err("locked Analyzer validation violated Z1 = Z0".into());
+    }
+    print_hierarchical_validation(EvaluationPartition::Validation, &report);
+    trainer
+        .save_checkpoint(&args[7])
+        .map_err(|e| e.to_string())?;
+    println!(
+        "checkpoint={} model_id={} baseline_mode=locked_z0",
+        args[7],
+        trainer.model_id().map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
 fn resume_hierarchical(args: &[String]) -> Result<(), String> {
     use lechiffre::datasets::behaviour_parquet_loader::{
         BehaviourParquetDataset, HierarchicalTrainer,
@@ -1013,6 +1074,9 @@ fn resume_hierarchical(args: &[String]) -> Result<(), String> {
         return Err(format!("checkpoint already exists: {}", args[5]));
     }
     let mut trainer = HierarchicalTrainer::load_checkpoint(&args[2]).map_err(|e| e.to_string())?;
+    if trainer.is_locked_analyzer() {
+        return Err("locked Analyzer checkpoints require --train-locked-analyzer".into());
+    }
     if trainer.is_adaptive_blueprint() {
         return Err("the adaptive Blueprint campaign is sealed".into());
     }
@@ -1528,16 +1592,23 @@ fn select_best_hierarchical(args: &[String]) -> Result<(), String> {
     let mut identity: Option<(
         Vec<u64>,
         lechiffre::datasets::behaviour_parquet_loader::TrainingEpisodeConfig,
+        bool,
     )> = None;
     for &path in &candidates {
         let trainer = HierarchicalTrainer::load_checkpoint(path).map_err(|e| e.to_string())?;
         let episode = trainer
             .training_episode()
             .ok_or("checkpoint missing training episode")?;
-        let current = (trainer.training_subjects().to_vec(), episode);
+        let current = (
+            trainer.training_subjects().to_vec(),
+            episode,
+            trainer.is_locked_analyzer(),
+        );
         if let Some(expected) = &identity {
             if expected != &current {
-                return Err("checkpoint subject selection or episode differs".into());
+                return Err(
+                    "checkpoint subject selection, episode or baseline mode differs".into(),
+                );
             }
         } else {
             identity = Some(current);
@@ -1589,6 +1660,11 @@ fn player_baseline_cli(args: &[String], advance: bool) -> Result<(), String> {
     let trainer = HierarchicalTrainer::load_checkpoint(&args[2]).map_err(|e| e.to_string())?;
     if trainer.completed_epochs().2 == 0 {
         return Err("model requires completed momentary training".into());
+    }
+    if trainer.is_locked_analyzer() {
+        return Err(
+            "locked Analyzer uses Z0 directly; player baseline files are not allowed".into(),
+        );
     }
     let dataset = BehaviourParquetDataset::open(&args[3]).map_err(|e| e.to_string())?;
     trainer
@@ -1666,6 +1742,7 @@ async fn main() {
             "--train-behavioural" => Some(train_hierarchical(&args)),
             "--generate-hand-chronology" => Some(generate_hand_chronology_cli(&args)),
             "--train-adaptive-blueprint" => Some(train_adaptive_blueprint_cli(&args)),
+            "--train-locked-analyzer" => Some(train_locked_analyzer_cli(&args)),
             "--calibrate-adaptive-radius" => Some(calibrate_adaptive_radius_cli(&args)),
             "--replay-adaptive-blueprint" => Some(replay_adaptive_blueprint_cli(&args)),
             "--resume-behavioural" => Some(resume_hierarchical(&args)),

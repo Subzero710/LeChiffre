@@ -322,6 +322,9 @@ impl HierarchicalTrainer {
         config: &AdaptiveBlueprintConfig,
     ) -> Result<(), HierarchicalTrainingError> {
         self.check_evaluation_dataset(dataset, partitions)?;
+        if self.is_locked_analyzer() {
+            return Err(HierarchicalTrainingError::InvalidPhaseOrHistory);
+        }
         match &self.adaptive_campaign {
             Some(campaign)
                 if campaign.config == *config && campaign.chronology == chronology.fingerprint =>

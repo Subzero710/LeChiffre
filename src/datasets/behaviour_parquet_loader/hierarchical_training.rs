@@ -16,6 +16,8 @@ pub const Z2_PRIOR_MARGINAL_SAMPLES: usize = 64;
 const VALIDATION_NOISE_SEED: u64 = 0x8c0a_f13e_61ad_90b7;
 const V13_CHECKPOINT: &str = "lechiffre.hierarchical.checkpoint.v13-cubic-bb-nll";
 const ADAPTIVE_CHECKPOINT: &str = "lechiffre.hierarchical.checkpoint.v14-episodic-joint.v2";
+const LOCKED_V13_CHECKPOINT: &str = "lechiffre.hierarchical.checkpoint.v13-locked-analyzer.v1";
+const LOCKED_ADAPTIVE_CHECKPOINT: &str = "lechiffre.hierarchical.checkpoint.v14-locked-analyzer.v1";
 
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -48,7 +50,8 @@ pub enum HierarchicalPhase {
 pub struct HierarchicalEpochReport {
     pub phase: HierarchicalPhase,
     pub decisions: usize,
-    /// G optimizer steps in this epoch (A steps coincide during Momentary).
+    /// Optimizer batches: G in Blueprint/Personalization, G and A in classical
+    /// Momentary, A only in locked Momentary.
     pub optimizer_steps: usize,
     /// Blueprint: Z0 objective; Personalization: Z1 objective; Momentary: mean
     /// prior/posterior objective. Joint action/sizing/timing NLL, excluding KL.
@@ -147,6 +150,84 @@ pub struct HierarchicalTrainer {
     last_subjects: Vec<u64>,
     dataset_fingerprint: Option<String>,
     adaptive_campaign: Option<AdaptiveCampaign>,
+    locked_analyzer: Option<LockedAnalyzerProgress>,
+}
+
+/// Separate post-campaign progress; the original campaign remains immutable.
+#[derive(Debug, Clone)]
+struct LockedAnalyzerProgress {
+    source_model_id: String,
+    frozen_state_id: String,
+    chronology_fingerprint: String,
+    epochs: u64,
+    optimizer_steps: u64,
+}
+
+impl LockedAnalyzerProgress {
+    fn value(&self) -> Value {
+        json!({
+            "source_model_id": self.source_model_id,
+            "frozen_state_id": self.frozen_state_id,
+            "chronology_fingerprint": self.chronology_fingerprint,
+            "epochs": self.epochs,
+            "optimizer_steps": self.optimizer_steps,
+        })
+    }
+
+    fn from_value(value: &Value, adaptive: bool) -> Result<Self, HierarchicalTrainingError> {
+        let bad = HierarchicalTrainingError::InvalidCheckpoint;
+        exact_keys(
+            value,
+            &[
+                "source_model_id",
+                "frozen_state_id",
+                "chronology_fingerprint",
+                "epochs",
+                "optimizer_steps",
+            ],
+        )
+        .map_err(bad)?;
+        let hex_id = |v: &Value| {
+            v.as_str()
+                .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(str::to_owned)
+                .ok_or_else(|| bad("invalid locked Analyzer fingerprint".into()))
+        };
+        let prefix = if adaptive {
+            "hierarchical-v14-episodic-joint-"
+        } else {
+            "hierarchical-v13-cubic-bb-nll-"
+        };
+        let source_model_id = value["source_model_id"]
+            .as_str()
+            .filter(|s| {
+                s.strip_prefix(prefix)
+                    .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            })
+            .ok_or_else(|| bad("invalid locked Analyzer source model id".into()))?
+            .to_owned();
+        let epochs = unsigned(&value["epochs"]).map_err(bad)?;
+        let optimizer_steps = unsigned(&value["optimizer_steps"]).map_err(bad)?;
+        if epochs == 0 || optimizer_steps < epochs {
+            return Err(bad("invalid locked Analyzer progress".into()));
+        }
+        Ok(Self {
+            source_model_id,
+            frozen_state_id: hex_id(&value["frozen_state_id"])?,
+            chronology_fingerprint: hex_id(&value["chronology_fingerprint"])?,
+            epochs,
+            optimizer_steps,
+        })
+    }
+}
+
+fn checkpoint_fingerprint(data: &[u8]) -> String {
+    let mut hash = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d_u128;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    for &byte in data {
+        hash = (hash ^ u128::from(byte)).wrapping_mul(PRIME);
+    }
+    format!("{hash:032x}")
 }
 
 /// The predictive action Fisher, averaged over pre-action contexts at Z0.
@@ -497,6 +578,7 @@ impl HierarchicalTrainer {
             last_subjects: Vec::new(),
             dataset_fingerprint: None,
             adaptive_campaign: None,
+            locked_analyzer: None,
         })
     }
 
@@ -520,6 +602,30 @@ impl HierarchicalTrainer {
     pub fn baseline_config(&self) -> BaselineAdaptationConfig {
         self.baseline_config
     }
+
+    pub fn is_locked_analyzer(&self) -> bool {
+        self.locked_analyzer.is_some()
+    }
+
+    /// In locked mode the complete baseline, including uncertainty and history
+    /// count, is identical for every player and every decision.
+    pub fn locked_player_baseline(&self) -> Result<PlayerBaseline, HierarchicalTrainingError> {
+        if !self.is_locked_analyzer() {
+            return Err(HierarchicalTrainingError::InvalidPhaseOrHistory);
+        }
+        Ok(PlayerBaseline::from_blueprint(&self.blueprint))
+    }
+
+    fn frozen_state_id(&self) -> Result<String, HierarchicalTrainingError> {
+        let data = serde_json::to_vec(&json!({
+            "z0": self.blueprint.centre().as_slice(),
+            "prior_std": self.blueprint.prior_std(),
+            "generator": self.generator.checkpoint_value(),
+            "generator_adam": self.generator_adam.checkpoint_value(),
+        }))?;
+        Ok(checkpoint_fingerprint(&data))
+    }
+
     pub fn training_episode(&self) -> Option<TrainingEpisodeConfig> {
         self.last_episode
     }
@@ -605,10 +711,14 @@ impl HierarchicalTrainer {
     /// Stable identifier for the exact shared learned model (Z0, A, G and adaptation policy).
     /// FNV-128 detects accidental model mismatches; it is not a cryptographic signature.
     pub fn model_id(&self) -> Result<String, HierarchicalTrainingError> {
-        let version = if self.baseline_config.uses_isotropic_precision() {
-            "v14-episodic-joint"
-        } else {
-            "v13-cubic-bb-nll"
+        let version = match (
+            self.baseline_config.uses_isotropic_precision(),
+            self.is_locked_analyzer(),
+        ) {
+            (true, true) => "v14-episodic-joint-locked-analyzer-v1",
+            (false, true) => "v13-cubic-bb-nll-locked-analyzer-v1",
+            (true, false) => "v14-episodic-joint",
+            (false, false) => "v13-cubic-bb-nll",
         };
         let data = serde_json::to_vec(&json!({
             "format":format!("lechiffre.hierarchical.model.{version}"),
@@ -619,12 +729,10 @@ impl HierarchicalTrainer {
             "baseline_learning_rate":self.baseline_config.learning_rate(),
             "baseline_max_step":self.baseline_config.max_step_prior_std(),
         }))?;
-        let mut hash = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d_u128;
-        const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
-        for byte in data {
-            hash = (hash ^ u128::from(byte)).wrapping_mul(PRIME);
-        }
-        Ok(format!("hierarchical-{version}-{hash:032x}"))
+        Ok(format!(
+            "hierarchical-{version}-{}",
+            checkpoint_fingerprint(&data)
+        ))
     }
 
     /// Hierarchical-only checkpoint. Exact model, optimizer, RNG, phase, and dataset provenance.
@@ -659,6 +767,19 @@ impl HierarchicalTrainer {
             value["format"] = json!(ADAPTIVE_CHECKPOINT);
             value["adaptive_campaign"] = campaign.value();
         }
+        if let Some(progress) = &self.locked_analyzer {
+            if progress.frozen_state_id != self.frozen_state_id()? {
+                return Err(HierarchicalTrainingError::InvalidCheckpoint(
+                    "locked Analyzer changed Z0, G or G optimizer".into(),
+                ));
+            }
+            value["format"] = json!(if self.adaptive_campaign.is_some() {
+                LOCKED_ADAPTIVE_CHECKPOINT
+            } else {
+                LOCKED_V13_CHECKPOINT
+            });
+            value["locked_analyzer"] = progress.value();
+        }
         let destination = path.as_ref();
         if destination.exists() {
             return Err(HierarchicalTrainingError::CheckpointAlreadyExists(
@@ -689,12 +810,15 @@ impl HierarchicalTrainer {
     pub fn load_checkpoint(path: impl AsRef<Path>) -> Result<Self, HierarchicalTrainingError> {
         let value: Value = serde_json::from_reader(File::open(path)?)?;
         let bad = HierarchicalTrainingError::InvalidCheckpoint;
-        let adaptive = match value["format"].as_str() {
-            Some(V13_CHECKPOINT) => false,
-            Some(ADAPTIVE_CHECKPOINT) => true,
+        let (adaptive, locked) = match value["format"].as_str() {
+            Some(V13_CHECKPOINT) => (false, false),
+            Some(ADAPTIVE_CHECKPOINT) => (true, false),
+            Some(LOCKED_V13_CHECKPOINT) => (false, true),
+            Some(LOCKED_ADAPTIVE_CHECKPOINT) => (true, true),
             _ => {
                 return Err(bad(format!(
-                    "expected {V13_CHECKPOINT} or {ADAPTIVE_CHECKPOINT}"
+                    "expected {V13_CHECKPOINT}, {ADAPTIVE_CHECKPOINT}, \
+                     {LOCKED_V13_CHECKPOINT} or {LOCKED_ADAPTIVE_CHECKPOINT}"
                 )));
             }
         };
@@ -720,6 +844,9 @@ impl HierarchicalTrainer {
         ];
         if adaptive {
             keys.push("adaptive_campaign");
+        }
+        if locked {
+            keys.push("locked_analyzer");
         }
         exact_keys(&value, &keys).map_err(bad)?;
         exact_keys(&value["blueprint"], &["centre", "prior_std"]).map_err(bad)?;
@@ -813,21 +940,48 @@ impl HierarchicalTrainer {
                 .ok_or_else(|| bad("invalid dataset fingerprint".into()))?
                 .to_owned(),
         );
+        let mut original_momentary = trainer.momentary_epochs;
+        let mut original_analyzer_steps = trainer.analyzer_adam.steps();
+        if locked {
+            let progress = LockedAnalyzerProgress::from_value(&value["locked_analyzer"], adaptive)?;
+            original_momentary = original_momentary
+                .checked_sub(progress.epochs)
+                .ok_or_else(|| bad("inconsistent locked Analyzer epochs".into()))?;
+            original_analyzer_steps = original_analyzer_steps
+                .checked_sub(progress.optimizer_steps)
+                .ok_or_else(|| bad("inconsistent locked Analyzer optimizer steps".into()))?;
+            if progress.frozen_state_id != trainer.frozen_state_id()? {
+                return Err(bad("locked Analyzer frozen state mismatch".into()));
+            }
+            if !adaptive
+                && ((original_momentary == 0 && original_analyzer_steps != 0)
+                    || original_analyzer_steps < original_momentary)
+            {
+                return Err(bad("inconsistent source Analyzer progress".into()));
+            }
+            trainer.locked_analyzer = Some(progress);
+        }
         if adaptive {
             let campaign = AdaptiveCampaign::from_value(&value["adaptive_campaign"])?;
-            if !campaign.matches_epochs(trainer.completed_epochs())
-                || trainer.generator_adam.steps() == 0
+            if !campaign.matches_epochs((
+                trainer.blueprint_epochs,
+                trainer.personalization_epochs,
+                original_momentary,
+            )) || trainer.generator_adam.steps() == 0
                 || !campaign.matches_optimizer_steps(
                     trainer.generator_adam.steps(),
-                    trainer.analyzer_adam.steps(),
+                    original_analyzer_steps,
                 )
+                || trainer.locked_analyzer.as_ref().is_some_and(|progress| {
+                    !campaign.matches_chronology(&progress.chronology_fingerprint)
+                })
             {
                 return Err(bad("inconsistent sealed campaign progress".into()));
             }
             trainer.adaptive_campaign = Some(campaign);
         }
         if trainer.blueprint_epochs == 0
-            || (!adaptive && trainer.momentary_epochs > 0 && trainer.personalization_epochs == 0)
+            || (!adaptive && original_momentary > 0 && trainer.personalization_epochs == 0)
             || trainer.last_subjects.is_empty()
             || trainer
                 .last_subjects
@@ -1111,7 +1265,7 @@ impl HierarchicalTrainer {
         history_hands: usize,
         provider: &mut P,
     ) -> Result<HierarchicalEpochReport, HierarchicalTrainingError> {
-        if self.baseline_config.uses_isotropic_precision() {
+        if self.baseline_config.uses_isotropic_precision() || self.is_locked_analyzer() {
             return Err(HierarchicalTrainingError::TrainingPhaseCompleted);
         }
         if self.blueprint_epochs == 0
@@ -1160,21 +1314,42 @@ impl HierarchicalTrainer {
         baseline: &PlayerBaseline,
         decisions: &[(GeneratorObservation, LegalActionSpace)],
     ) -> Result<(f64, f64), HierarchicalTrainingError> {
-        let mut g_batch = GeneratorGradientBatch::new(&self.generator);
+        self.train_momentary_batch(baseline, decisions)
+    }
+
+    fn train_momentary_batch<'a>(
+        &mut self,
+        baseline: &PlayerBaseline,
+        decisions: impl IntoIterator<Item = &'a (GeneratorObservation, LegalActionSpace)>,
+    ) -> Result<(f64, f64), HierarchicalTrainingError> {
+        if self.is_locked_analyzer() && baseline != &self.locked_player_baseline()? {
+            return Err(HierarchicalTrainingError::InvalidPhaseOrHistory);
+        }
+        let mut g_batch =
+            (!self.is_locked_analyzer()).then(|| GeneratorGradientBatch::new(&self.generator));
         let mut a_batch = AnalyzerGradientBatch::new(&self.analyzer);
         let mut next_noise = self.noise;
         let mut objective = 0.0;
         let mut kl = 0.0;
+        let mut count = 0usize;
         for (observation, legal) in decisions {
             let posterior = self.analyzer.infer_encoded(observation, baseline)?;
             let prior_noise = next_noise.sample(self.generator.latent_config().dimension());
             let post_noise = next_noise.sample(self.generator.latent_config().dimension());
             let prior_z = posterior.prior().sample(&prior_noise)?;
             let post_z = posterior.posterior().sample(&post_noise)?;
-            let prior_loss =
-                g_batch.accumulate_encoded(&self.generator, &prior_z, observation, legal)?;
-            let post_loss =
-                g_batch.accumulate_encoded(&self.generator, &post_z, observation, legal)?;
+            let (prior_loss, post_loss) = match &mut g_batch {
+                Some(batch) => (
+                    batch.accumulate_encoded(&self.generator, &prior_z, observation, legal)?,
+                    batch.accumulate_encoded(&self.generator, &post_z, observation, legal)?,
+                ),
+                None => (
+                    self.generator
+                        .evaluate_observation_encoded(&prior_z, observation, legal)?,
+                    self.generator
+                        .evaluate_observation_encoded(&post_z, observation, legal)?,
+                ),
+            };
             kl += a_batch.accumulate_encoded(
                 &self.analyzer,
                 baseline,
@@ -1186,20 +1361,23 @@ impl HierarchicalTrainer {
                 self.beta_kl,
             )?;
             objective += (prior_loss.total + post_loss.total) * 0.5;
+            count += 1;
         }
-        if decisions.is_empty() {
+        if count == 0 {
             return Err(HierarchicalTrainingError::EmptyTraining);
         }
-        // Compute both candidate updates before committing either one (or RNG).
-        let mut next_g = self.generator.clone();
+        // Compute candidate updates before committing either model or RNG.
         let mut next_a = self.analyzer.clone();
-        let mut next_g_optimizer = self.generator_adam.clone();
         let mut next_a_optimizer = self.analyzer_adam.clone();
-        next_g_optimizer.apply_batch(&mut next_g, g_batch)?;
         next_a_optimizer.apply_decision_batch(&mut next_a, a_batch)?;
-        self.generator = next_g;
+        if let Some(batch) = g_batch {
+            let mut next_g = self.generator.clone();
+            let mut next_g_optimizer = self.generator_adam.clone();
+            next_g_optimizer.apply_batch(&mut next_g, batch)?;
+            self.generator = next_g;
+            self.generator_adam = next_g_optimizer;
+        }
         self.analyzer = next_a;
-        self.generator_adam = next_g_optimizer;
         self.analyzer_adam = next_a_optimizer;
         self.noise = next_noise;
         Ok((objective, kl))
@@ -1213,6 +1391,12 @@ impl HierarchicalTrainer {
         count: usize,
         provider: &mut P,
     ) -> Result<PlayerBaseline, HierarchicalTrainingError> {
+        if self.is_locked_analyzer() {
+            if count != 0 {
+                return Err(HierarchicalTrainingError::InvalidPhaseOrHistory);
+            }
+            return self.locked_player_baseline();
+        }
         let adapter = PlayerBaselineAdapter::new(self.blueprint.clone(), self.baseline_config)?;
         let mut state = adapter.initialize_player();
         if hands.len() < count {
@@ -1249,7 +1433,12 @@ impl HierarchicalTrainer {
         provider: &mut P,
     ) -> Result<Value, HierarchicalTrainingError> {
         use crate::behavioural::FeaturizedHand;
-        if history == 0 || iterations == 0 || !learning_rate.is_finite() || learning_rate <= 0.0 {
+        if self.is_locked_analyzer()
+            || history == 0
+            || iterations == 0
+            || !learning_rate.is_finite()
+            || learning_rate <= 0.0
+        {
             return Err(HierarchicalTrainingError::InvalidConfiguration);
         }
         self.check_evaluation_dataset(dataset, partitions)?;
@@ -2278,6 +2467,12 @@ impl HierarchicalTrainer {
         history_hands: usize,
         provider: &mut P,
     ) -> Result<PlayerBaseline, HierarchicalTrainingError> {
+        if self.is_locked_analyzer() {
+            if history_hands != 0 {
+                return Err(HierarchicalTrainingError::InvalidPhaseOrHistory);
+            }
+            return self.locked_player_baseline();
+        }
         let train_history = self.evaluation_train_history(dataset, partitions, id)?;
         self.personalize(id, &train_history, history_hands, provider)
     }
@@ -2492,7 +2687,7 @@ impl HierarchicalTrainer {
     ) -> Result<Vec<ReferenceValidationReport>, HierarchicalTrainingError> {
         self.check_evaluation_dataset(dataset, partitions)?;
         selected_subjects(dataset, &self.last_subjects)?;
-        if hands == 0 {
+        if hands == 0 || self.is_locked_analyzer() {
             return Err(HierarchicalTrainingError::InvalidConfiguration);
         }
         let adapter = PlayerBaselineAdapter::new(self.blueprint.clone(), self.baseline_config)?;
@@ -2657,10 +2852,13 @@ impl HierarchicalTrainer {
         partition: EvaluationPartition,
         provider: &mut P,
     ) -> Result<HierarchicalValidationReport, HierarchicalTrainingError> {
-        let history_hands = self
-            .last_episode
-            .ok_or(HierarchicalTrainingError::NotTrained)?
-            .support_hands;
+        let history_hands = if self.is_locked_analyzer() {
+            0
+        } else {
+            self.last_episode
+                .ok_or(HierarchicalTrainingError::NotTrained)?
+                .support_hands
+        };
         self.evaluate_with_history(
             dataset,
             subjects,
@@ -2728,6 +2926,9 @@ impl HierarchicalTrainer {
     ) -> Result<HierarchicalValidationReport, HierarchicalTrainingError> {
         if self.momentary_epochs == 0 {
             return Err(HierarchicalTrainingError::NotTrained);
+        }
+        if self.is_locked_analyzer() && history_hands != 0 {
+            return Err(HierarchicalTrainingError::InvalidPhaseOrHistory);
         }
         self.check_evaluation_dataset(dataset, partitions)?;
         selected_subjects(dataset, subjects)?;
@@ -3373,6 +3574,47 @@ mod tests {
                 }
             }
             assert!(candidate.is_adaptive_blueprint());
+            if p == 0.0 && g == 0.0 {
+                let mut locked = candidate.clone();
+                let original_a = locked.analyzer.checkpoint_value();
+                let original_steps = locked.analyzer_adam.steps();
+                let original_frozen = locked.frozen_state_id().unwrap();
+                let original_epochs = locked.completed_epochs();
+                let mut trained = locked
+                    .train_locked_analyzer(
+                        &dataset,
+                        &partitions,
+                        &chronology,
+                        1,
+                        &mut training_legal,
+                    )
+                    .unwrap();
+                let epoch = trained.pop().unwrap();
+                assert_eq!(epoch.decisions, 6);
+                assert_eq!(epoch.optimizer_steps, 2);
+                assert_eq!(locked.frozen_state_id().unwrap(), original_frozen);
+                assert_ne!(locked.analyzer.checkpoint_value(), original_a);
+                assert_eq!(locked.analyzer_adam.steps(), original_steps + 2);
+                assert_eq!(
+                    locked.completed_epochs(),
+                    (original_epochs.0, original_epochs.1, original_epochs.2 + 1)
+                );
+                assert_eq!(
+                    locked.locked_player_baseline().unwrap(),
+                    PlayerBaseline::from_blueprint(locked.blueprint())
+                );
+                let path = std::env::temp_dir()
+                    .join(format!("lechiffre-locked-v14-{}.json", std::process::id()));
+                locked.save_checkpoint(&path).unwrap();
+                let restored = HierarchicalTrainer::load_checkpoint(&path).unwrap();
+                std::fs::remove_file(path).unwrap();
+                assert!(restored.is_locked_analyzer());
+                assert!(restored.is_adaptive_blueprint());
+                assert_eq!(restored.model_id().unwrap(), locked.model_id().unwrap());
+                assert_eq!(restored.frozen_state_id().unwrap(), original_frozen);
+                assert_eq!(restored.analyzer_adam.steps(), original_steps + 2);
+                assert_eq!(restored.completed_epochs(), locked.completed_epochs());
+            }
             assert_eq!(
                 candidate.generator_adam.steps(),
                 *initial_update_count.get_or_insert(candidate.generator_adam.steps())
@@ -4460,6 +4702,148 @@ mod tests {
             12
         );
         assert_eq!(actual.completed_epochs(), (1, 2, 0));
+    }
+
+    #[test]
+    fn locked_analyzer_preserves_blueprint_and_resumes_without_personalization() {
+        let dataset = dataset();
+        let partitions = DatasetPartitions::canonical_for_test(&dataset);
+        let chronology = VerifiedHandChronology::verify(
+            &json!({
+                "format": "lechiffre.hand-chronology.v2",
+                "sources": [{
+                    "format": "pokernow-csv", "session_id": "fixture",
+                    "source_fingerprint": "00000000000000000000000000000000",
+                    "retained_hands": 9,
+                }],
+                "dataset_fingerprint": dataset.dataset_fingerprint(),
+                "manifest_fingerprint": partitions.manifest_fingerprint(),
+                "hands": (0..9).map(|i| json!({
+                    "hand_id": format!("h{i}"), "hand_index": i,
+                    "start_unix_ms": i * 100, "end_unix_ms": i * 100 + 10,
+                })).collect::<Vec<_>>(),
+            }),
+            &dataset,
+            &partitions,
+        )
+        .unwrap();
+        let episode = TrainingEpisodeConfig::new(2, 1).unwrap();
+        let mut source = trainer();
+        let mut train_legal = |_, hand: &crate::behavioural::HandId, _| {
+            assert!(matches!(
+                hand.as_str(),
+                "h0" | "h1" | "h2" | "h3" | "h4" | "h5"
+            ));
+            Ok::<_, &'static str>(decision(600).1)
+        };
+        let mut validation_legal = |_, hand: &crate::behavioural::HandId, _| {
+            assert_eq!(hand.as_str(), "h6");
+            Ok::<_, &'static str>(decision(600).1)
+        };
+        source
+            .train_blueprint_epoch(&dataset, &[42], &partitions, episode, &mut train_legal)
+            .unwrap();
+        let reference = source
+            .evaluate_blueprint(&dataset, &partitions, &mut validation_legal)
+            .unwrap();
+        let original_id = source.model_id().unwrap();
+        let original_g = source.generator.checkpoint_value();
+        let original_gopt = source.generator_adam.checkpoint_value();
+        let original_a = source.analyzer.checkpoint_value();
+        let original_z0 = source.blueprint.clone();
+        let mut continuous = source.clone();
+        continuous
+            .train_locked_analyzer(&dataset, &partitions, &chronology, 2, &mut train_legal)
+            .unwrap();
+        let mut resumed = source.clone();
+        let reports = resumed
+            .train_locked_analyzer(&dataset, &partitions, &chronology, 1, &mut train_legal)
+            .unwrap();
+        assert_eq!(reports[0].decisions, 6);
+        assert_eq!(reports[0].optimizer_steps, 2);
+        assert_eq!(resumed.completed_epochs(), (1, 0, 1));
+        assert_eq!(resumed.generator.checkpoint_value(), original_g);
+        assert_eq!(resumed.generator_adam.checkpoint_value(), original_gopt);
+        assert_eq!(resumed.blueprint, original_z0);
+        assert_ne!(resumed.analyzer.checkpoint_value(), original_a);
+        assert_ne!(resumed.model_id().unwrap(), original_id);
+        let report = resumed
+            .evaluate(
+                &dataset,
+                &[42],
+                &partitions,
+                EvaluationPartition::Validation,
+                &mut validation_legal,
+            )
+            .unwrap();
+        assert_eq!(report.history_hands, 0);
+        assert_eq!(report.z0_action_accuracy, reference.action_accuracy);
+        assert_eq!(report.z1_action_accuracy, reference.action_accuracy);
+        assert_eq!(report.z0_predictive_nll, reference.predictive_nll);
+        assert_eq!(report.z1_predictive_nll, reference.predictive_nll);
+        assert_eq!(report.z0_components, reference.components);
+        assert_eq!(report.z1_components, reference.components);
+        assert!(report.z2_prior_marginal_nll.is_finite());
+        assert!(
+            resumed
+                .evaluate_with_history(
+                    &dataset,
+                    &[42],
+                    &partitions,
+                    EvaluationPartition::Validation,
+                    1,
+                    &mut validation_legal,
+                )
+                .is_err()
+        );
+        assert!(
+            resumed
+                .train_momentary_epoch(&dataset, &[42], &partitions, episode, 0, &mut train_legal)
+                .is_err()
+        );
+        let path =
+            std::env::temp_dir().join(format!("lechiffre-locked-v13-{}.json", std::process::id()));
+        resumed.save_checkpoint(&path).unwrap();
+        let value: Value = serde_json::from_reader(File::open(&path).unwrap()).unwrap();
+        assert_eq!(value["format"], json!(LOCKED_V13_CHECKPOINT));
+        assert_eq!(
+            value["locked_analyzer"]["source_model_id"],
+            json!(original_id)
+        );
+        let mut restored = HierarchicalTrainer::load_checkpoint(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(restored.is_locked_analyzer());
+        assert_eq!(
+            restored.frozen_state_id().unwrap(),
+            resumed.frozen_state_id().unwrap()
+        );
+        assert_eq!(restored.model_id().unwrap(), resumed.model_id().unwrap());
+        assert_eq!(
+            restored.locked_player_baseline().unwrap().observed_hands(),
+            0
+        );
+        restored
+            .train_locked_analyzer(&dataset, &partitions, &chronology, 1, &mut train_legal)
+            .unwrap();
+        assert_eq!(restored.completed_epochs(), (1, 0, 2));
+        assert_eq!(restored.model_id().unwrap(), continuous.model_id().unwrap());
+        assert_eq!(
+            restored.analyzer_adam.checkpoint_value(),
+            continuous.analyzer_adam.checkpoint_value()
+        );
+        assert_eq!(restored.noise.state, continuous.noise.state);
+        assert_eq!(restored.generator.checkpoint_value(), original_g);
+        assert_eq!(restored.generator_adam.checkpoint_value(), original_gopt);
+        assert_eq!(restored.blueprint, original_z0);
+        let mut invalid = value.clone();
+        invalid["locked_analyzer"]["optimizer_steps"] = json!(9999);
+        std::fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+        assert!(HierarchicalTrainer::load_checkpoint(&path).is_err());
+        let mut invalid = value;
+        invalid["locked_analyzer"]["frozen_state_id"] = json!("0".repeat(32));
+        std::fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+        assert!(HierarchicalTrainer::load_checkpoint(&path).is_err());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

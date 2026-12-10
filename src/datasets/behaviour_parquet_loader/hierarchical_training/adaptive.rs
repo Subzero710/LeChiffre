@@ -213,6 +213,10 @@ impl AdaptiveCampaign {
         })
     }
 
+    pub(super) fn matches_chronology(&self, fingerprint: &str) -> bool {
+        self.chronology == fingerprint
+    }
+
     pub(super) fn matches_epochs(&self, epochs: (u64, u64, u64)) -> bool {
         let n = self.config.epochs as u64;
         epochs
@@ -1101,6 +1105,107 @@ fn geometry_objective(
 impl HierarchicalTrainer {
     pub fn is_adaptive_blueprint(&self) -> bool {
         self.adaptive_campaign.is_some()
+    }
+
+    /// Train only A with the complete baseline fixed at its initial Z0 state.
+    /// All retained population Train decisions are used exactly once per epoch;
+    /// the sealed adaptive campaign's identity and causal exclusions still apply.
+    pub fn train_locked_analyzer<P: ExactLegalityProvider>(
+        &mut self,
+        dataset: &BehaviourParquetDataset,
+        partitions: &DatasetPartitions,
+        chronology: &VerifiedHandChronology,
+        epochs: usize,
+        provider: &mut P,
+    ) -> Result<Vec<HierarchicalEpochReport>, HierarchicalTrainingError> {
+        if epochs == 0
+            || self.baseline_config.uses_isotropic_precision() != self.is_adaptive_blueprint()
+        {
+            return Err(HierarchicalTrainingError::InvalidPhaseOrHistory);
+        }
+        self.check_evaluation_dataset(dataset, partitions)?;
+        chronology.check(dataset, partitions)?;
+        selected_subjects(dataset, &self.last_subjects)?;
+        let excluded = if let Some(campaign) = &self.adaptive_campaign {
+            if !campaign.matches_chronology(&chronology.fingerprint) {
+                return Err(HierarchicalTrainingError::TrainingPartitionChanged);
+            }
+            let reserve = data::reserved_hands(dataset, &campaign.config)?;
+            data::training_exclusions(dataset, chronology, &campaign.config, &reserve)
+        } else {
+            BTreeSet::new()
+        };
+        let mut working = self.clone();
+        if let Some(progress) = &working.locked_analyzer {
+            if progress.chronology_fingerprint != chronology.fingerprint
+                || progress.frozen_state_id != working.frozen_state_id()?
+            {
+                return Err(HierarchicalTrainingError::TrainingPartitionChanged);
+            }
+        } else {
+            working.locked_analyzer = Some(LockedAnalyzerProgress {
+                source_model_id: self.model_id()?,
+                frozen_state_id: self.frozen_state_id()?,
+                chronology_fingerprint: chronology.fingerprint.clone(),
+                epochs: 0,
+                optimizer_steps: 0,
+            });
+        }
+        let train = TrainSet::prepare(dataset, partitions, chronology, &excluded, provider)?;
+        let population = train.population();
+        let baseline = working.locked_player_baseline()?;
+        let mut reports = Vec::new();
+        for _ in 0..epochs {
+            let mut objective = 0.0;
+            let mut kl = 0.0;
+            let mut optimizer_steps = 0usize;
+            let previous_steps = working.analyzer_adam.steps();
+            for batch in population.chunks(working.optimization.blueprint_batch_decisions) {
+                let (batch_objective, batch_kl) =
+                    working.train_momentary_batch(&baseline, batch.iter().copied())?;
+                objective += batch_objective;
+                kl += batch_kl;
+                optimizer_steps += 1;
+            }
+            if !objective.is_finite() || !kl.is_finite() {
+                return Err(HierarchicalTrainingError::NonFiniteUpdate);
+            }
+            let steps = u64::try_from(optimizer_steps)
+                .map_err(|_| HierarchicalTrainingError::CountOverflow)?;
+            if working.analyzer_adam.steps().checked_sub(previous_steps) != Some(steps) {
+                return Err(HierarchicalTrainingError::InvalidPhaseOrHistory);
+            }
+            working.momentary_epochs = working
+                .momentary_epochs
+                .checked_add(1)
+                .ok_or(HierarchicalTrainingError::CountOverflow)?;
+            let progress = working
+                .locked_analyzer
+                .as_mut()
+                .ok_or(HierarchicalTrainingError::InvalidPhaseOrHistory)?;
+            progress.epochs = progress
+                .epochs
+                .checked_add(1)
+                .ok_or(HierarchicalTrainingError::CountOverflow)?;
+            progress.optimizer_steps = progress
+                .optimizer_steps
+                .checked_add(steps)
+                .ok_or(HierarchicalTrainingError::CountOverflow)?;
+            reports.push(HierarchicalEpochReport {
+                phase: HierarchicalPhase::Momentary,
+                decisions: train.count,
+                optimizer_steps,
+                mean_objective: objective / train.count as f64,
+                mean_conditional_kl: Some(kl / train.count as f64),
+            });
+        }
+        if working.frozen_state_id()? != self.frozen_state_id()? {
+            return Err(HierarchicalTrainingError::InvalidCheckpoint(
+                "locked Analyzer changed Z0, G or G optimizer".into(),
+            ));
+        }
+        *self = working;
+        Ok(reports)
     }
 
     #[allow(clippy::too_many_arguments)]
