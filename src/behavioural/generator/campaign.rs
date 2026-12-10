@@ -18,12 +18,14 @@ impl ObjectiveGradient {
         self.0.action.bias[index]
     }
 
-    fn layers(&self) -> [&LayerGradients; 4] {
+    fn layers(&self) -> [&LayerGradients; 6] {
         [
             &self.0.state,
             &self.0.action,
             &self.0.sizing,
             &self.0.timing,
+            &self.0.modulation_context,
+            &self.0.modulation_latent,
         ]
     }
 
@@ -34,6 +36,8 @@ impl ObjectiveGradient {
             &mut gradients.action,
             &mut gradients.sizing,
             &mut gradients.timing,
+            &mut gradients.modulation_context,
+            &mut gradients.modulation_latent,
         ]
         .into_iter()
         .zip(other.layers())
@@ -74,11 +78,26 @@ impl ObjectiveGradient {
             &mut out.0.action,
             &mut out.0.sizing,
             &mut out.0.timing,
+            &mut out.0.modulation_context,
+            &mut out.0.modulation_latent,
         ]
         .into_iter()
-        .zip([&p.state, &p.action, &p.sizing, &p.timing])
-        .zip([&q.state, &q.action, &q.sizing, &q.timing])
-        {
+        .zip([
+            &p.state,
+            &p.action,
+            &p.sizing,
+            &p.timing,
+            &p.modulation_context,
+            &p.modulation_latent,
+        ])
+        .zip([
+            &q.state,
+            &q.action,
+            &q.sizing,
+            &q.timing,
+            &q.modulation_context,
+            &q.modulation_latent,
+        ]) {
             for ((d, &a), &b) in target
                 .weights
                 .iter_mut()
@@ -118,6 +137,8 @@ impl ObjectiveGradient {
             before.latent_config(),
             GeneratorParameters {
                 state: layer(&p.state, &self.0.state)?,
+                modulation_context: layer(&p.modulation_context, &self.0.modulation_context)?,
+                modulation_latent: layer(&p.modulation_latent, &self.0.modulation_latent)?,
                 action: layer(&p.action, &self.0.action)?,
                 sizing: layer(&p.sizing, &self.0.sizing)?,
                 timing: layer(&p.timing, &self.0.timing)?,
@@ -436,10 +457,7 @@ impl NeuralBehaviourGenerator {
         for (g, &s) in hidden.iter_mut().zip(&pass.state) {
             *g *= 1.0 - s * s;
         }
-        let input =
-            self.parameters
-                .state
-                .backward(&pass.input, &hidden, Some(&mut gradient.0.state));
+        let input = self.state_backward(&pass, &hidden, Some(&mut gradient.0), None)?;
         if input.iter().any(|v| !v.is_finite()) {
             return Err(GeneratorError::NonFiniteGradient);
         }
@@ -768,9 +786,7 @@ impl JointProbe {
         for (g, s) in hidden.iter_mut().zip(state) {
             *g *= 1.0 - s * s;
         }
-        let _ = p
-            .state
-            .backward(&left.forward.input, &hidden, Some(&mut gradient.0.state));
+        let _ = model.state_backward(&left.forward, &hidden, Some(&mut gradient.0), None)?;
         Ok(gradient)
     }
 
@@ -788,12 +804,19 @@ impl JointProbe {
             .state
             .weights_f64
             .chunks_exact(p.state.input_width())
+            .zip(
+                p.modulation_latent
+                    .weights_f64
+                    .chunks_exact(p.modulation_latent.input_width()),
+            )
+            .zip(&prediction.forward.context_factor)
             .zip(&prediction.forward.state)
-            .map(|(row, &s)| {
+            .map(|(((row, modulation), &c), &s)| {
                 row[GENERATOR_CONTEXT_WIDTH..]
                     .iter()
+                    .zip(modulation)
                     .zip(prior_std)
-                    .map(|(w, &std)| w * (1.0 - s * s) * f64::from(std))
+                    .map(|((w, u), &std)| (w + c * u) * (1.0 - s * s) * f64::from(std))
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
@@ -1091,7 +1114,7 @@ mod tests {
     fn joint_geometry_backpropagates_through_all_heads_on_both_endpoints() {
         let probe = probe(5.0);
         let model = model();
-        let z = profile();
+        let z = model.latent_config().profile(vec![0.2, -0.3]).unwrap();
         let mut shifted = z.as_slice().to_vec();
         shifted[0] += 0.4;
         let shifted = model.latent_config().profile(shifted).unwrap();
@@ -1120,6 +1143,45 @@ mod tests {
                 "layer {i}: {numeric} vs {}",
                 d.bias[index]
             );
+        }
+        for (is_context, gradient) in [
+            (true, &analytic.0.modulation_context),
+            (false, &analytic.0.modulation_latent),
+        ] {
+            let index = gradient
+                .weights
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+                .unwrap()
+                .0;
+            assert!(gradient.weights[index].abs() > 0.0);
+            let score = |delta: f32| {
+                let mut p = model.parameters.clone();
+                let layer = if is_context {
+                    &mut p.modulation_context
+                } else {
+                    &mut p.modulation_latent
+                };
+                let mut w = layer.weights().to_vec();
+                w[index] += delta;
+                let coordinate = w[index];
+                *layer = DenseLayer::new(
+                    layer.input_width(),
+                    layer.output_width(),
+                    w,
+                    layer.biases().to_vec(),
+                )
+                .unwrap();
+                let m = NeuralBehaviourGenerator::new(model.latent_config(), p).unwrap();
+                let a = probe.prediction(&m, &z).unwrap();
+                let b = probe.prediction(&m, &shifted).unwrap();
+                (probe.distance(&a, &b).squared(), coordinate)
+            };
+            let (hi, xhi) = score(0.001);
+            let (lo, xlo) = score(-0.001);
+            let numeric = (hi - lo) / (f64::from(xhi) - f64::from(xlo));
+            assert!((numeric - gradient.weights[index]).abs() < 2e-6 * (1.0 + numeric.abs()));
         }
     }
 }

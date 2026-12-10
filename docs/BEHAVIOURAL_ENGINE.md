@@ -1,220 +1,79 @@
-# LeChiffre — Behavioral Engine hiérarchique Z₀ / Z₁ / Z₂
+# Moteur comportemental LeChiffre — champ de gradients causal
 
-LeChiffre dispose d'un **seul Analyzer A**, d'un **seul Generator G** et d'un **même espace latent** pour les trois niveaux. Les entraînements A/G historiques, la CLI qui les pilotait et les anciens checkpoints ont été supprimés. **Aucune migration silencieuse ni repli sur l'ancien trainer n'est autorisé.**
+## Modèle
 
-## Signification des niveaux
+Le pipeline `--train-causal-field` entraîne un générateur conditionnel G et un blueprint Z₀, communs à tous les joueurs. Z₀ et le latent individuel Z₁ appartiennent au même espace continu de 32 dimensions. Chaque joueur commence exactement à Z₀. Les identifiants pseudonymes servent exclusivement au regroupement des mains et à l'exclusion de mains entières ; ils ne sont pas des entrées du réseau. Les cartes publiques et privées ne sont pas des entrées.
 
-- **Z₀ (blueprint)** : vecteur latent global entraîné uniquement à partir des mains humaines de la partition Train. Le vecteur est appris conjointement avec G. Son écart-type de référence reste un hyperparamètre explicite ; ce n'est pas une incertitude populationnelle calibrée.
-- **Z₁ (baseline individuelle)** : vecteur initialisé **exactement à Z₀**. Il est adapté après chaque main observée du joueur, avec G fixé, en utilisant la vraisemblance jointe action, sizing et timing. Ses précisions diagonales accumulent une approximation empirique de l'information. La distance de Z₁ à Z₀ n'est pas forcée à croître.
-- **Z₂ (état instantané)** : distribution inférée par A pour une décision donnée. Le **prior** ne lit que les caractéristiques avant action et Z₁ ; le **posterior** peut lire `ObservedAction` après l'action. Ces deux chemins partagent les mêmes paramètres de A. La reconstruction posterior n'est jamais présentée comme une prédiction prospective.
+Pour le contexte pré-décision C, G calcule un état caché de largeur 64 :
 
-Aucune carte privée, carte publique, nom de joueur ou identifiant n'entre dans A ou G. L'identifiant pseudonyme sert seulement au regroupement des mains et à la persistance des profils.
-
-## Entraînement
-
-Le seul trainer est `HierarchicalTrainer` dans `src/datasets/behaviour_parquet_loader/hierarchical_training.rs`.
-
-1. **Blueprint** : `train_blueprint_epoch()` met à jour Z₀ et G sur toutes les décisions Train, y compris celles des sujets non sélectionnés pour Personalization. Les mini-batches déterministes suivent l'ordre d'ingestion des mains, puis l'ordre des sujets dans la main. `blueprint_batch_decisions` est obligatoire ; le dernier mini-batch incomplet est utilisé. Le nombre de décisions doit égaler la couverture Train et `optimizer_steps` indique le nombre réel de mises à jour.
-2. **Personnalisation** : `train_personalization_epoch()` parcourt toutes les décisions des sujets sélectionnés dans Train, par `(hand_index, subject_id, sequence_index)`. Chaque sujet possède un état Z₁ et précision initialisé depuis Z₀ au début de chaque trajectoire disjointe de `support_hands` mains exploitables (au moins une décision du sujet). Le dernier bloc incomplet est conservé. Les mains sans décision du sujet ne consomment pas le budget. G apprend uniquement la NLL jointe (action, sizing conditionnel et timing) de G(C, Z₁ avant la main). Après la dernière décision du sujet dans une main complète, l'adaptateur met à jour son état une seule fois, sans modifier G. Les états traversent les mises à jour Adam ; si une main traverse deux batches, son adaptation utilise le G du batch contenant sa dernière décision. Il n'y a ni fenêtre Support glissante, ni replay des anciennes mains, ni gradient à travers l'adaptation. L'adaptateur réévalue uniquement les décisions de la main qui vient de se terminer pour son gradient latent. Les batches mixtes conservent `blueprint_batch_decisions` décisions, dernier batch incomplet inclus. Z₀ et A restent figés. Le vecteur, la précision et les compteurs sont réinitialisés ensemble à chaque frontière de trajectoire et au début de chaque nouvelle époque. Les profils utilisés pour prédire les mains d’une trajectoire complète ont de 0 à `support_hands - 1` mains d’historique. Le protocole Momentary reste inchangé.
-3. **Momentané** : `train_momentary_epoch()` entraîne A et G à partir du prior, du posterior et d'une KL conditionnelle, toujours à paramètres fixes pendant la construction d'un batch. Le prior ne lit pas l'action actuelle. G utilise uniquement la moyenne des NLL jointes des deux branches Z₂. Z₁ reste adapté directement via G sur Support, sans dépendance aux Z₂ inférés.
-
-Chaque phase a son objectif propre, sans termes auxiliaires aux niveaux précédents. `mean_objective` rapporte la NLL jointe de la phase (Z₀, Z₁, ou moyenne des tirages prior/posterior), hors KL. Les mesures Z₀ et Z₁ restent des diagnostics, pas des objectifs ajoutés. Les modifications de G peuvent changer les prédictions à Z₀ même si le vecteur Z₀ reste figé.
-
-La séparation globale est **Train / Validation / Test** sur des mains entières, par manifeste validé. Pour Momentary, Support et Query sont des rôles locaux **strictement à l'intérieur de Train** : le sampler de `training_data.rs` crée des Query successives non dupliquées pour chaque joueur, en prenant pour chaque Query un Support constitué des `support_hands` mains Train immédiatement précédentes. Le dernier bloc Query peut contenir moins de `query_hands` mains. Les mains qui n'ont pas de décision cible peuvent servir de Support. Une main rejetée à l'import ou structurellement invalide ne fournit aucun événement. Toute décision exploitée requiert un `LegalActionSpace` issu du replay exact `rs-poker`, jamais inféré à partir de l'action observée.
-
-### Découpage des mains retenues, sans fuite entre décisions
-
-La commande `--split-behaviour-dataset-hands <parquet-dir> <new-manifest.json>`
-crée, en Rust, un manifeste **70 % train / 15 % validation / 15 % test**, en
-comptant les **mains retenues complètes**, jamais les décisions. Les deux
-premières tailles sont arrondies à l'entier inférieur et le reliquat est
-attribué au test. Le manifeste conserve pour chaque main son `hand_id`, son
-`hand_index`, son nombre de décisions et sa taille de table. Il inclut
-l'empreinte déterministe non cryptographique utilisée par les checkpoints.
-Il indique aussi les effectifs disponibles pour chaque sujet pseudonymisé
-dans chaque partition.
-
-Exécution depuis le Makefile existant avec le répertoire de données monté en
-`/host` dans Docker :
-
-```bash
-DATA="$HOME/lechiffre-data-v02"
-RUN_OPTIONS="--user $(id -u):$(id -g) --volume ${DATA}:/host"
-sudo make behavioural RUN_OPTIONS="$RUN_OPTIONS" ARGS="--split-behaviour-dataset-hands /host/parquet-v02-prepared /host/hand-split-v02.json"
+```
+h = tanh(W_C C + W_Z Z + b + (U_C C) ⊙ (U_Z Z))
 ```
 
-Pour 17 611 mains, le découpage comprend 12 327 mains train, 2 641 validation
-et 2 643 test. Tous les événements d'une même main et toutes ses associations
-aux joueurs restent dans une partition unique. Le dataset Parquet d'origine est
-conservé intact ; le chemin du manifeste doit être nouveau.
+Les projections U_C et U_Z sont linéaires, à biais fixés à zéro. Leurs matrices utilisent l'initialisation Xavier uniforme déterministe du générateur. L'interaction multiplicative est commune aux trois têtes ; aucune dimension latente n'est réservée à une action ou une composante. Le Jacobien latent de l'état est `diag(1-h²) (W_Z + diag(U_C C) U_Z)`.
 
-**Le `hand_index` représente l'ordre d'ingestion, pas un horodatage réel.** Le manifeste ne prouve donc pas la chronologie des sessions. En revanche, les identités de toutes les mains, leurs décisions, les effectifs des partitions, les effectifs par sujet et l'empreinte du dataset sont vérifiés contre le Parquet à chaque commande.
+- Action : distribution softmax sur le masque exact des cinq actions légales.
+- Sizing : distribution conditionnelle pour Bet/Raise, sur les classes occupées de 0,1 BB et l'atome all-in. Le moteur fournit les bornes intégrales en chips, la granularité et la BB ; les coefficients cubiques B-spline définissent les logits des classes ordinaires. L'exécution d'une classe choisit le montant légal non-all-in le plus proche de son centre (égalité vers le montant inférieur).
+- Timing : normale conditionnée par Action et Sizing dans `log1p(ms)`, avec moyenne entraînable et écart-type `softplus(raw_scale)+0.05`.
 
-Le format canonique est **`lechiffre.ingestion-hand-split.v2`** (algorithme 2). Le champ incorrect `hierarchical_training_integration` a été supprimé. Le lecteur rejette un manifeste v1 : regénérer uniquement le manifeste à partir du même Parquet par `--split-behaviour-dataset-hands`, sans réimporter ni réauditer le dataset. Aucun manifeste incomplet, altéré ou lié à un autre dataset n'est accepté.
+La NLL par décision est la somme des NLL Action, Sizing conditionnel lorsque applicable, et Timing lorsqu'il est observé. La normalisation des lois de probabilité fait partie de leur définition. Le modèle ne déduit jamais la légalité à partir de l'action cible.
 
-### Dataset autonome : légalité exacte stockée une fois
+## Spécialisation directe
 
-La source de vérité de la légalité reste le replay `rs-poker` : à l'import CSV/JSON,
-le moteur reconstruit les masques d'actions autorisées et les bornes intégrales de mise.
-À partir de cette version, `--export-poker-with-the-boys-parquet` scelle également
-`exact_legality.v1.json` dans le répertoire du dataset. Le fichier ne contient
-aucun identifiant de joueur ; il conserve pour chaque décision retenue le masque
-`fold/check/call/bet/raise` et les bornes exactes (`min_added_chips`,
-`max_added_chips`, `chip_unit`, `big_blind_chips`). Un champ ne peut pas être reconstruit
-ou déduit d'une action effectivement observée.
+Sur une main complète du joueur H_t, toutes les prédictions utilisent le même état avant main Z_t. Après observation, la transition unique est :
 
-Pour **le Parquet déjà exporté**, exécuter une seule fois
-`--attach-behaviour-legality <parquet-dir> <fichier-source> <session-id> [...]`
-avec **les mêmes sessions sources utilisées lors de l'export initial**. La commande
-valide toutes les décisions retenues et refuse les entrées manquantes, les indices
-supplémentaires de mains retenues et toute incompatibilité avec le contexte ou
-la mise réellement observée. L'attachement est atomique (publication par lien),
-non réinscriptible. Les fichiers `events.parquet`, `subjects.parquet`, le split v2
-et leur empreinte **restent inchangés** ; aucun nouvel import ou split n'est requis.
-
-**Ensuite toutes les commandes Train / Resume / Evaluate / Select / Create-Baseline /
-Advance-Baseline fonctionnent sans CSV/JSON ni session-id.** La lecture vérifie
-la version, les identités, le nombre et l'ordre de toutes les décisions, les
-limites exactes, l'empreinte du dataset et celle de la légalité. Si la légalité
-manque ou ne correspond pas, aucun entraînement ni évaluation ne démarre.
-Les checkpoints globaux sont strictement versionnés v13, avec empreinte séparée
-de la légalité pour refuser une reprise sur d'autres bornes de jeu.
-
-Le blueprint Z₀/G apprend uniquement sur Train. En Personalization, Z₁ est cumulatif à l’intérieur de chaque trajectoire Train ; en Momentary, Z₁ est adapté sur chaque Support de Train et G/A sont entraînés sur toutes les Query distinctes de Train. En Validation et Test, tous les poids sont figés et Z₁ n'utilise que les dernières `support_hands` mains Train exploitables de chaque joueur (au moins une décision du sujet), un budget explicite lié au checkpoint. Un historique insuffisant est une erreur. **Test ne consomme jamais Validation comme historique.** La métrique Z₂ posterior demeure une reconstruction après observation.
-
-### Configuration explicite
-
-`configs/hierarchical.example.json` contient **toutes les clés obligatoires**. Les anciennes clés `first_query_hand_index`, `first_evaluation_hand_index` et `evaluation_hands` sont refusées ; `support_hands` et `query_hands` décrivent un épisode Momentary interne à Train ; `support_hands` fixe aussi la longueur des trajectoires Personalization (en mains exploitables) et le budget de validation. Il s'agit d'un exemple de syntaxe, non d'hyperparamètres optimisés pour des données réelles : les nombres de mains par épisode et les pseudonymes doivent être remplacés par les valeurs de ton dataset. Toute clé inconnue, clé manquante ou champ de longueur incorrecte entraîne une erreur.
-
-```bash
-cargo run --release -- --train-behavioural configs/hierarchical.example.json data/parquet hand-split-v2.json model-v13.json
+```
+g_t = sum_{d in H_t} grad_Z NLL(G, Z_t, d)
+Z_{t+1} = Z_t - g_t
 ```
 
-Chaque époque Blueprint et Personalization imprime une validation de Z₀ sur la cohorte de sujets sélectionnés ; chaque époque Personalization imprime aussi une validation de Z₁ avec `support_hands` mains exploitables. Les scores ne consultent jamais Test. Une campagne peut s'arrêter à Blueprint (`personalization_epochs: 0`, `momentary_epochs: 0`) ou à Personalization (`momentary_epochs: 0`). Le checkpoint est alors enregistré et peut être repris avec une configuration de reprise explicite ; aucun retour à une phase antérieure n'est accepté.
+Les gradients et les coordonnées de cette trajectoire sont en f64. Le coefficient de transition est exactement un. Il n'existe ni recherche de pas, ni précision accumulée, ni moyenne des contributions, ni régularisation vers Z₀, ni contrainte de déplacement. Un gradient nul laisse naturellement Z inchangé. Les dimensions et les valeurs finies sont vérifiées ; une erreur numérique interrompt la commande. G reste fixe pendant une trajectoire et sa rétropropagation. Les paramètres G sont persistés en f32 et les calculs des couches denses utilisent les poids convertis en f64. Les biais des projections multiplicatives sont constants.
 
-```bash
-cargo run --release -- --evaluate-blueprint blueprint-v13.json data/parquet hand-split-v2.json blueprint-validation.json
+## Apprentissage causal
+
+Une époque comprend toutes les décisions de Train retenues, une fois chacune. Chaque joueur possède une trajectoire chronologique complète depuis Z₀. Il n'existe pas de réinitialisation intermédiaire par fenêtre ou profondeur. Une trajectoire à mains chevauchantes est refusée : la transition de main complète exige que la main précédente soit terminée avant la suivante.
+
+L'objectif unique est `sum_i sum_t L_{i,t}(G,Z_{i,t})`, où `L_{i,t}` est la somme des NLL de la main avant observation. Les gradients directs et temporels sont calculés au même snapshot G/Z₀ sur tout Train. Si v désigne l'adjoint des pertes strictement futures par rapport à Z_{t+1}, la récurrence inverse est :
+
+```
+adjoint_Z_t = g_t + v - H_ZZ(L_t) v
+grad_G += grad_G L_t - H_GZ(L_t) v
 ```
 
-L'ordre d'ingestion ne constitue pas une preuve de chronologie temporelle. L'application refuse de remplacer un chemin existant.
+Les produits Hessien-vecteur et les dérivées mixtes sont analytiques, y compris les têtes conditionnelles et la modulation. Les différences finies sont des contrôles de tests. L'adjoint final de chaque trajectoire contribue à Z₀. La somme des gradients des trajectoires est appliquée une seule fois par époque via Adam pour G et Z₀, avec leurs taux explicitement configurés. Les trajectoires des joueurs sont évaluées en parallèle sur les CPU disponibles, avec OpenBLAS à un thread par appel. La réduction des gradients suit l’ordre des identifiants, indépendamment de l’ordonnancement des travailleurs. Les contextes et les bases cubiques sont préparés une seule fois ; les produits directs et mixtes sont calculés conjointement au retour. Les produits matriciels `DᵀX` sont accumulés en blocs de 128 décisions, sans moyenne ni mise à jour des poids entre blocs. Les buffers sont réutilisés et les gradients complets sont contrôlés aux frontières des blocs. Adam n'intervient jamais dans le déplacement de Z₁. Il n'existe ni objectif auxiliaire, ni pondération de classe, ni pénalité géométrique, ni traitement de Z₂ ou A dans ce pipeline.
 
-### Contrôle de la personnalisation avec G figé
+## Données et commandes
 
-Dès la fin de Blueprint, `--benchmark-personalization` mesure l'apport de Z₁ indépendamment de toute phase ultérieure. La commande accepte également un checkpoint après Personalization ou Momentary. Elle ne modifie ni Z₀, ni G, ni A, ni leurs états d'optimisation et ne sauvegarde aucun checkpoint. Pour chaque budget explicite (zéro, puis valeurs strictement croissantes), elle reconstruit Z₁ depuis Z₀ avec les dernières mains exploitables de Train et mesure sa NLL et son accuracy sur les mêmes décisions Validation. Le score Z₀ est calculé une seule fois ; à zéro main les rapports numériques doivent être exactement identiques. Toute couverture différente, tout historique insuffisant ou tout fichier de sortie existant est une erreur.
+Le pilote lie strictement le Parquet `parquet-v02-prepared`, le manifeste par mains, la chronologie vérifiée et `exact_legality.v1.json` à leurs quatre empreintes. Le manifeste divise les mains retenues complètes en Train/Validation/Test (70/15/15). `hand_index` désigne l'ordre d'ingestion ; les rangs chronologiques proviennent du fichier de chronologie source vérifié. La préparation du Train retire toutes les mains contenant le sujet réservé, y compris les décisions des autres joueurs sur ces mains. La couverture Train est contrôlée par le nombre de décisions. Test n'est sélectionné par aucune commande du pilote.
 
-```bash
-cargo run --release -- --benchmark-personalization blueprint-v13.json data/parquet hand-split-v2.json 0,1,10,50,100 personalization-benchmark.json
+Les configurations JSON exigent exactement `epochs`, `held_out_subject_id`, `seed`, `generator_lr`, `z0_lr`. Le sujet réservé est 4, 5 ou 7. Le nombre d'époques, la graine et les deux taux sont positifs ; la dimension 32 et la largeur 64 font partie du contrat du pilote. Z₀ est initialisé à zéro. Les commandes s'exécutent dans le conteneur runtime :
+
+```
+--train-causal-field <config.json> <parquet-dir> <manifest.json> <chronology.json> <new-checkpoint.json> <new-training.jsonl>
+--resume-causal-field <epoch.train.json> <parquet-dir> <manifest.json> <chronology.json> <new-checkpoint.json> <new-training.jsonl>
+--replay-causal-field <checkpoint.json> <parquet-dir> <manifest.json> <chronology.json> <new-report.jsonl>
 ```
 
-Le rapport `lechiffre.behavioural.personalization-benchmark.v1` contient la référence Z₀ (`reference`), les scores Z₁ par budget (`reports`), les compteurs de phases, les identifiants et empreintes de la campagne. Aucun score de Z₂ n'est produit. Le benchmark complet `--benchmark-behavioural` exige toujours un entraînement Momentary terminé. Le contrôle ne constitue ni un replay en ligne ni une preuve de chronologie réelle.
+Le checkpoint `lechiffre.causal-field.context-modulation.v1` contient G, Z₀ f64, la configuration, les empreintes des données et son identifiant déterministe. Le checkpoint d’inférence contient uniquement les paramètres nécessaires au replay. Le répertoire `<new-checkpoint.json>.epochs/` contient, pour chaque époque terminée, `epoch-NNNNNN.json` (inférence) et `epoch-NNNNNN.train.json` (état complet de reprise, avec les deux états Adam, la configuration totale, l’époque, les métriques et les empreintes). La reprise exige un état d’entraînement valide et des chemins de sortie neufs ; elle conserve le nombre total d’époques et les taux. Le tampon du rapport est vidé à chaque époque et la console indique la préparation, les débuts et fins d’époques et la progression des passages avant et inverse. Les nombres JSON sont relus avec round-trip f64. Les sorties ne remplacent jamais un fichier existant. Les formats incompatibles et les empreintes divergentes sont des erreurs. Le rapport d'entraînement contient les sommes NLL et les matrices de confusion avant la mise à jour de chaque époque, le gradient Z₀, le Z₀ après mise à jour et l'identifiant du checkpoint final. Le rapport d'entraînement ne sélectionne aucun checkpoint sur les cibles réservées.
 
-### Validation, Test et score probabiliste Z₂
+## Replay prédictif
 
-```bash
-# Rapport JSON créé sans remplacement du fichier existant :
-cargo run --release -- --evaluate-behavioural model-v13.json data/parquet hand-split-v2.json validation validation-report-v4.json
+Pour le modèle qui exclut le joueur 7, les joueurs connus 3, 6, 8, 11, 13 et 14 utilisent les 100 dernières mains Train retenues, puis les mêmes cibles Validation à chaque profondeur. Le joueur réservé utilise les 100 premières mains Train réservées et les mains Train réservées suivantes comme cibles. Les modèles qui excluent 4 et 5 mesurent chacun leur sujet réservé. L'exclusion est rétrospective par identité, pas une coupure globale chronologique au début de la Query.
 
-# Test final, une seule fois le checkpoint sélectionné :
-cargo run --release -- --evaluate-behavioural selected-v13.json data/parquet hand-split-v2.json test test-report-v3.json
+Le replay vérifie l'empreinte du couple Support/Query de chaque sujet (mains, rangs et indices des décisions), et l'absence de chevauchement temporel. Les profondeurs sont 0, 1, 2, 5, 10, 25, 50, 100, dans une unique trajectoire Support. Les décisions Query ne modifient jamais Z ni G. Le rapport exporte les latents et gradients bruts des transitions, les sommes NLL séparées, les matrices de confusion, les effectifs et taux de reconnaissance par action, les corrections et les nouvelles erreurs contre Z₀, pour chaque sujet et cohorte. Les agrégats additionnent les décisions ; l'accuracy est un rapport de compteurs, pas une moyenne des joueurs.
 
-# Sélection du meilleur checkpoint selon la NLL *marginale* du prior Z₂ :
-cargo run --release -- --select-best-behavioural data/parquet hand-split-v2.json selected-v13.json model-a.json,model-b.json
-```
+Les objectifs d'évaluation sont la préservation des références Z₀ (69,17 % connus, 58,74 % inconnus), un gain Z₁ d'au moins 10 points pour chacune des deux cohortes, une progression de la reconnaissance des cinq actions et des NLL comportementales interprétables séparément. Ces objectifs ne constituent pas des termes de la fonction d'apprentissage.
 
-L'évaluation calcule `z0_predictive_nll`, `z1_predictive_nll` et `z2_prior_marginal_nll` sur les mêmes décisions. Pour ce dernier score, 64 tirages indépendants de la loi prior de Z₂ passent par G ; l'intégration Monte Carlo est réalisée par log-mean-exp stable. Les tirages viennent d'un flux déterministe propre à l'évaluation et ne modifient jamais la reprise d'entraînement. Le score `z2_posterior_reconstruction_nll` reste **une reconstruction après observation**, jamais une prédiction prospective ni un critère de sélection. Les métriques action, sizing conditionnel aux mises/relances et timing sont séparées avec leurs dénominateurs exacts dans le JSON `lechiffre.behavioural.validation.v4`. Le timing utilise la densité normale en `log1p(ms)` (pas une masse discrète en millisecondes arrondies). La décomposition marginale utilise la règle de chaîne : NLL(action), NLL(sizing | action) et NLL(timing | action, sizing). La moyenne jointe égale la moyenne action + la fréquence de mises/relances × la moyenne sizing conditionnelle + la moyenne timing.
+## Diagnostic différentiel
 
-Le benchmark d'historique compare exactement les mêmes décisions Validation pour tous les budgets explicites (zéro, puis valeurs strictement croissantes). Chaque Z₁ est construit depuis Z₀ avec les dernières mains exploitables Train, puis figé. Aucun sujet n'est écarté pour satisfaire un budget trop grand. Les trois accuracies d'action utilisent l'argmax, pour Z₂ après moyenne des cinq probabilités d'action sur les 64 tirages du prior ; les mêmes tirages sont réutilisés entre budgets. NLL et accuracy mesurent les prédictions et non une vérité terrain de l'espace latent. Ce benchmark mesure l'effet de la quantité d'historique, pas un replay en ligne ni une généralisation à des joueurs inconnus.
+La commande `--diagnose-causal-field <support|train> <checkpoint.json> <parquet-dir> <manifest.json> <chronology.json> <new-report.jsonl>` mesure un checkpoint figé, sans mise à jour des paramètres ni sélection de modèle. Le mode `support` vérifie les sélections Support/Query du replay, déroule les 100 mains de chaque Support et mesure les préactivations et les dérivées de tanh sur les mêmes décisions Query à Z₀ et après la première main. Le mode `train` couvre chaque trajectoire Train intégrale, avec l'exclusion de mains entières définie par le checkpoint. Test est exclu des deux modes.
 
-```bash
-cargo run --release -- --benchmark-behavioural model-v13.json data/parquet hand-split-v2.json 0,1,10,50,100 history-benchmark.json
-```
+Pour la première main de chaque trajectoire, le rapport contient les NLL et gradients latents Action, Sizing et Timing séparés, les sommes par main, le gradient joint de production et le résidu de décomposition. Les préactivations, les dérivées de tanh et les paramètres/dérivées Timing sont mesurés à Z avant la transition puis à Z après la transition, sur les mêmes observations. La Jacobienne J = I − H_Z L_main est reconstruite par produits Hessienne-vecteur analytiques sur les 32 vecteurs de la base canonique, avant et après la transition ; la seconde mesure décrit la même main réévaluée, et non une deuxième transition réelle. Les matrices utilisent les lignes pour les coordonnées de sortie et les colonnes pour les coordonnées d'entrée.
 
-Le format `lechiffre.behavioural.history-benchmark.v1` contient les rapports, identifiants et empreintes de la campagne. La sélection existante par NLL Z₂ seule ne qualifie pas le modèle aux trois niveaux : vérifier séparément la préservation des références avant Test.
+Sur toutes les mains de chaque trajectoire, le passage inverse part d'un adjoint terminal nul et mesure les normes du gradient, de l'adjoint futur, du produit Hessienne-vecteur, de l'adjoint transporté et de l'adjoint courant, selon la récurrence d'entraînement. Les vecteurs de la première transition et l'adjoint final en Z₀ sont exportés. Une erreur numérique est enregistrée avec sa phase et sa main ; la trajectoire concernée ne reçoit aucun résultat substitué, et le résumé indique explicitement `complete: false`. Les autres erreurs interrompent la publication. Le diagnostic n'exécute ni Adam ni une nouvelle règle de spécialisation.
 
-La commande `--evaluate-unseen-behavioural` a été supprimée : elle ne garantissait pas la séparation des joueurs reliés par des mains communes. Le protocole courant mesure des nouvelles mains de joueurs présents dans Train ; un benchmark **réellement** indépendant par joueur exige une définition distincte de partitions par groupes disjoints. Aucun résultat de ce type n'est revendiqué par le test actuel.
+## Périmètres indépendants
 
-### Exports sizing (CLI, hors suite de tests)
+Les API `HierarchicalTrainer`, `PlayerBaselineAdapter` et les commandes hiérarchiques/adaptatives Z₀/Z₁/Z₂ restent des interfaces distinctes, avec leurs propres objectifs et états. Elles partagent G et le moteur de légalité, mais ne sont pas appelées par le pipeline causal. Les formats hiérarchiques sont `lechiffre.hierarchical.checkpoint.v13-cubic-bb-nll-context-modulation.v1` et `lechiffre.hierarchical.checkpoint.v14-episodic-joint-context-modulation.v1` ; leurs checkpoints ne sont pas acceptés par le replay causal. La spécialisation directe de ce pilote n'est pas l'adaptateur de production.
 
-Les campagnes sur données réelles sont des commandes explicites, jamais des tests Rust ignorés dépendant de variables d'environnement ou de fichiers préexistants sur l'hôte. Les tests utilisent uniquement des fixtures autonomes. Le service Docker `behavioural` reçoit les chemins de données et de sortie par des montages explicites fournis à l'exécution.
-
-```text
---export-sizing-reference-train <checkpoint.json> <parquet-dir> <manifest.json> <new-output.jsonl>
---export-sizing-diagnostic <blueprint.json> <personalized.json> <parquet-dir> <manifest.json> <positive-history> <new-output.jsonl>
-```
-
-Le premier export utilise le checkpoint pour vérifier les empreintes et sélectionner ses sujets, sans inférence ni adaptation. Il écrit un en-tête de provenance, les mises Train avec leur grille légale exacte, puis un pied de fichier de comptage. Le second exporte sur Validation les prédictions Z0 et Z1 au budget explicite, pour deux checkpoints compatibles Blueprint et Personalized avant Momentary. Les modèles restent figés et l'adaptation Z1 n'utilise que Train. Aucun accès à des décisions Test pour l'évaluation, aucun réentraînement, aucun chemin local imposé, aucune écriture de checkpoint. Les sorties JSONL sont publiées uniquement après réussite complète et ne remplacent jamais un fichier existant.
-
-### Diagnostic expérimental de Z₁
-
-`--diagnose-personalization <checkpoint.json> <parquet-dir> <manifest.json> <history> <iterations> <learning-rate> <new-report.json>` compare Z₀, l'adaptation en ligne inchangée, l'ajustement direct de Z sur le même support Train (NLL jointe ou action seule), puis l'ajustement action seule sur tout Train (diagnostic hors budget opérationnel). Les ajustements directs utilisent Adam plein lot dans les unités de l'écart type initial, sans régularisation, avec moyenne par main (puis par décision à l’intérieur de chaque main), depuis Z₀, avec budget explicite et sans sélection sur Validation. Ils ne constituent pas un oracle global ni une garantie de convergence. Le rapport contient les pertes et normes de gradient à chaque itération, les dérivées séparées par main et le déplacement effectif en ligne, les changements d'argmax et la matrice de confusion. Validation n'est utilisée que pour mesurer les profils déjà ajustés. Aucun modèle partagé ni checkpoint n'est modifié. Tous les chemins sont explicites ; la sortie ne remplace jamais un fichier existant.
-
-### Sauvegarde et reprise
-
-Le format unique est `lechiffre.hierarchical.checkpoint.v13-cubic-bb-nll`. Les anciens formats V11/V12/V12.1 sont refusés sans conversion. V13 repart de l’initialisation V11 avec Adam, mais la NLL sizing remplace le CRPS dans l’objectif de toutes les phases. Les anciennes configurations `personalization_history_hands` sont refusées ; `personalization_epochs` et `personalization_extra_epochs` restent des entiers obligatoires.
-
-V13 conserve la grille de V11 (introduite en V10) (shared-BB), les trajectoires de Personalization, l'adaptation Z1, les têtes action/timing et OpenBLAS. Les classes ordinaires sont les dixièmes de BB, préflop et postflop. Un montant exact en chips est associé à `k = floor((20*chips + BB_chips)/(2*BB_chips))`, arrondi au dixième le plus proche, demi-intervalles vers le haut. La classe est autorisée si et seulement si elle contient au moins un montant légal non-all-in. L'all-in reste un atome distinct, même s'il partage une classe BB. Pour exécuter une classe, choisir le montant légal non-all-in le plus proche de k/10 BB (égalité vers le montant inférieur). Aucune classe vide n'est tirée. Le masque peut changer si la granularité légale change ; à masque identique, mêmes caractéristiques normalisées et mêmes paramètres, l'objectif sizing et ses gradients ne dépendent pas de l'échelle monétaire.
-
-Pour un état G de largeur H >= 2 et une action Bet/Raise, une couche dense produit le logit all-in et K = 3H coefficients a_i. Pour les bins ordinaires occupés, x = log1p(k/10), u = (x - x_min)/(x_max - x_min). Les bornes sont les premier et dernier bins ordinaires, non l’atome all-in. Pour un bin unique, u = 0 par définition. E(u) = somme_i a_i B_i(u), où B_i est la base cubique ouverte uniforme (extrémités répétées quatre fois, K-3 intervalles égaux sur [0,1]). Les nœuds ne dépendent que du domaine légal, pas des paramètres appris. Aucun facteur scalaire additionnel. Initialisation Xavier uniforme, biais nuls, dimensions et tirages identiques à V10 : 193 sorties pour G64.
-
-Le softmax est exact sur les seuls bins légaux. La récursion locale de Cox-de Boor calcule au plus quatre poids par bin ; la rétropropagation accumule B^T fois les résidus dans les K coefficients. Forward O(N), backward O(N+K), mémoire O(N+K), sans matrice N × K. La couche dense et sa rétropropagation utilisent les chemins OpenBLAS existants. Les tirages suivent la CDF des bins. La NLL sizing est une masse par bin BB, non comparable directement aux NLL par chip V1-V9. En V13, l’entraînement utilise uniquement la NLL jointe : la contribution sizing est la NLL de l’atome all-in ou du bin BB observé (Bernoulli all-in puis softmax conditionnel ordinaire). Aucun terme auxiliaire ni poids supplémentaire. La NLL sizing reste utilisée pour l’adaptation Z₁, les évaluations et la sélection par NLL marginale. Le CRPS exact de la distribution des représentants exécutables en BB, all-in inclus, divisé par le pot pré-action en BB, reste mesuré en diagnostic Validation sans contribuer au gradient. Le timing reste conditionné sur le montant exact observé/exécuté. Le diagnostic Validation exporte le MAP et la médiane exécutables, les bins BB et le CRPS en fraction du pot sur la distribution des représentants exécutables. L'ancien patch expérimental V10 à huit logistiques n'est pas compatible.
-
-```bash
-cargo run --release -- --resume-behavioural model-v13.json data/parquet hand-split-v2.json resumed-v13.json configs/hierarchical-resume.example.json
-```
-
-La configuration de reprise est stricte. Les phases ne peuvent pas être rejouées dans le mauvais ordre. Les changements de dataset, de sujets, d'épisode Support/Query ou de manifeste sont rejetés. Le checkpoint `lechiffre.ag.checkpoint` est **incompatible et explicitement refusé**.
-
-## Persistance des baselines Z₁
-
-Chaque `PlayerBaselineState` possède le vecteur, l'incertitude, la précision diagonale, les compteurs de mains/décisions, la dernière main exploitée et une frontière globale **exclusive** `processed_before_hand_index`. Ces informations sont stockées à part du modèle global dans le format `lechiffre.player_baseline.v1`.
-
-```bash
-# Première construction (depuis Z₀, avant la main d'index 800)
-cargo run --release -- --create-player-baseline model-v13.json data/parquet 42 800 player42-v1.json
-
-# Mise à jour uniquement sur les mains nouvelles d'index < 1000
-cargo run --release -- --advance-player-baseline model-v13.json data/parquet 42 1000 player42-v1.json player42-v2.json
-```
-
-Les profils sont liés au **model_id exact** et au `subject_id` pseudonyme. Toute discordance est bloquante. Le nouvel état est écrit atomiquement dans un fichier inédit : ni l'entrée, ni le modèle, ni les poids A/G ne sont modifiés. Une erreur de légalité ou de décodage annule l'intégralité de la mise à jour. Le dernier index déjà couvert interdit de rejouer les mêmes mains. Un autre modèle global nécessite une personnalisation distincte ; les coordonnées Z₁ ne sont pas interchangeables entre versions.
-
-Z₂ n'est pas un profil permanent. Il se calcule lors de l'observation d'une décision ou lorsqu'un prior est demandé avant celle-ci. Son archivage n'est pas nécessaire à la persistance de Z₁.
-
-## Code maintenu, code supprimé
-
-- Conservés : `GeneratorGradientBatch`, les têtes action/sizing/timing, `PlayerBaselineAdapter`, `ExactLegalityProvider`, la validation du replay exact, les adaptateurs sources et le Parquet strict.
-- Une seule implémentation d'épisodes : `training_data.rs` et ses blocs Query successifs dans Train. `sampling.rs` et `training_episode.rs` ont été supprimés avec leurs réexports : ces deux chemins n'étaient pas consommés par `HierarchicalTrainer` et ne respectaient pas directement le manifeste global.
-- Le split par composantes de sujets (`split_subjects`, `SubjectSplitConfig`, `SubjectDatasetSplit`) a été supprimé : la CLI utilise exclusivement le manifeste par mains ; `cooccurrence_components` demeure pour les statistiques exactes.
-- Les abstractions `BehaviourGenerator` et `validate_latent_dimensions` ont été supprimées : le seul trainer vérifie déjà les dimensions concrètes A/G/Z₀ dans son constructeur. `BehaviourLatentModel`, réellement utilisé par A et G, demeure.
-- `evaluate_unseen` a été supprimé : il ne prouvait qu'une différence de listes d'identifiants, pas l'isolation des groupes de cooccurrence. La CLI, les docs et les tests liés ont été nettoyés.
-- Supprimés aussi : le champ obsolète du manifeste, l'ancien score Z₂ au latent moyen et les lecteurs des formats précédents. Aucune compatibilité silencieuse n'est proposée.
-
-Le même `G(C, Z)` génère les distributions d'actions légales, tailles de mise et temps de décision. Les montants autorisés restent définis en unités de jetons exactes par le moteur NLHE.
-
-## Contrôles d'intégration
-
-```bash
-cargo fmt --all -- --check
-cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked --all-targets --all-features
-cargo test --locked --doc --all-features
-```
-
-Un résultat CI positif prouve seulement que les contrôles automatisés du dépôt réussissent. Une validation sur des mains réelles retenues pour test doit encore démontrer la valeur prédictive de Z₁/Z₂, les diagnostics de collapse et la calibration du modèle.
-
-### Coût de calcul de l'adaptation
-
-L'adaptation de Z₁ conserve la NLL jointe et la rétropropagation d’entrée, sans allouer ni calculer les produits extérieurs des gradients de paramètres. Les batches Blueprint/Personalization utilisent leur snapshot G immuable directement, puis vérifient encore l'identité du modèle avant Adam. Le buffer de gradients par décision est réutilisé pour la somme candidate ; une erreur n'altère pas l'accumulateur précédent. G utilise OpenBLAS LP64 de Debian (dépendance de compilation et d'exécution obligatoire) : DGEMV pour les couches denses et la propagation des dérivées, DGER pour les gradients individuels, et DGEMM pour les sommes de produits extérieurs des batches Blueprint/Personalization. Les lignes de X et D sont accumulées par décision, puis la matrice DᵀX est calculée avant Adam. Les poids persistés restent f32, leurs conversions f64 sont mises en cache et rafraîchies après Adam. Les calculs restent f64, mais l'ordre des sommes et les arrondis peuvent différer. Les images fixent OPENBLAS_NUM_THREADS=1. Le réseau A conserve son implémentation actuelle.
-
-
-## Diagnostic du champ de gradients G/Z₀ sur les références V14
-
-La commande `--diagnose-gradient-field <oracle|history|transfer> <checkpoint-7> <campaign-7> <checkpoint-4> <campaign-4> <checkpoint-5> <campaign-5> <parquet-dir> <manifest> <chronology> <new-report.jsonl>` produit un rapport de développement `lechiffre.behavioural.gradient-field-diagnostic.v1`. Les trois identifiants de modèles, les quatre empreintes des sélections de replay et les matrices de confusion Z₀ historiques sont contrôlés. Les sélections comprennent les six sujets connus 3/6/8/11/13/14 sur Validation et les trois sujets 4/5/7 sur leurs historiques réservés. Aucune décision Test n’est sélectionnée pour un ajustement, une mesure ou un panel. Les paramètres G et Z₀ sont immuables ; aucun calcul de Z₂, aucun appel d'inférence à A, aucun entraînement et aucun appel à l'adaptateur de production ne participent au diagnostic. Le modèle complet est chargé pour contrôler son identité.
-
-- `oracle` : ajustement de Z sur Query, en NLL jointe et en NLL Action seule, puis score sur cette même Query. Ce score est un ajustement in-sample, pas une prédiction ni une borne garantie du meilleur score accessible. Il ne sert pas à sélectionner un modèle.
-- `history` : ajustements indépendants depuis Z₀ sur les sommes des NLL des préfixes de 1, 2, 5, 10, 25, 50 et 100 mains, puis mesure sur Support et sur les mêmes cibles Query disjointes à toutes les profondeurs. La profondeur zéro utilise Z₀ sans ajustement.
-- `transfer` : chaque checkpoint induit sa propre matrice 9 × 9 entre historiques et Query, à Z₀ et aux sept profondeurs non nulles. Chaque case expose les neuf produits scalaires Action/Sizing/Timing entre sommes de gradients, et leur somme jointe. À 100 mains, deux déplacements effectifs sont calculés sur l'historique source (objectifs joint et Action), puis évalués sur les neuf Query. Les cases hors diagonale et les résultats sur un checkpoint autre que celui de la sélection historique sont des diagnostics contrefactuels ; l'ordre temporel entre sujets et l'indépendance des Query vis-à-vis de ces autres checkpoints ne sont pas certifiés. Aucun gradient de Query ne choisit les déplacements du mode `transfer`.
-
-Le solveur diagnostique BFGS inverse complet démarre à Z₀ avec une matrice identité pour chaque ajustement. Il utilise les gradients analytiques du latent et des sommes brutes, sans régularisation, précision accumulée, pondération de classes ou division par les observations. La recherche de pas utilise les conditions Armijo et de courbure forte de Wolfe sur les essais représentables en f32, avec amplitude initiale 1, coefficients 10⁻⁴ et 0,9, au plus 32 essais par recherche, 24 déplacements acceptés et 64 évaluations par ajustement (évaluation initiale incluse). Le critère de stationnarité est la norme infinie du gradient brut ≤ 10⁻⁴. Les limites numériques, de courbure ou de budget ont des statuts explicites : le dernier itéré accepté est mesuré sans le déclarer convergé et sans changement de solveur. La matrice de BFGS est un espace de travail numérique temporaire, non un état de joueur. Ces budgets diagnostiques ne définissent pas une règle d'adaptation en production.
-
-Le rapport contient les compteurs d'accuracy et de confusion, les sommes NLL Action/Sizing/Timing/jointe, les corrections et nouvelles erreurs, les traces d'optimisation, les latents et déplacements, et, pour les ajustements causaux, les spectres Fisher sommés sur les panels fixes et la distance comportementale à Z₀. Aucun terme Fisher n'entre dans l'optimisation. Les agrégats de cohorte additionnent les compteurs des décisions ; ils indiquent le nombre d'ajustements et de stationnarités déclarées. Une limite coopérative de 600 secondes est contrôlée pendant les opérations de diagnostic, à partir de l'entrée de la commande ; les opérations indivisibles d'entrée/sortie ne sont pas préemptées. Le rapport se termine par un enregistrement `summary` portant `complete: true` et `reason: completed` si le diagnostic est complet. À expiration du budget temporel, les enregistrements entièrement écrits sont publiés avec un `summary` portant `complete: false` et `reason: time_budget`, et la commande retourne un code de sortie non nul. Un ajustement dont la mesure est interrompue n'est pas publié comme résultat complet ; si le budget expire avant la fin des vérifications initiales, le rapport peut ne contenir que le résumé incomplet. Toute autre erreur empêche la publication du fichier JSONL final. La publication ne remplace jamais un fichier existant. Les fichiers d'entrée ne sont pas modifiés.
+Le toolchain et le runtime sont les images Docker du dépôt ; le moteur utilise OpenBLAS LP64. Le poste hôte ne requiert pas Rust. Les contrôles d'intégration et tests s'exécutent via `make test` et `make build`.

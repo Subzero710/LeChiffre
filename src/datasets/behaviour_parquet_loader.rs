@@ -57,6 +57,12 @@ pub use hierarchical_training::{
     ReferenceValidationReport, VerifiedHandChronology, Z2_PRIOR_MARGINAL_SAMPLES,
 };
 
+/// Configuration for a new causal training campaign or its resumable snapshot.
+pub enum CausalTrainingSource<'a> {
+    Fresh(&'a serde_json::Value),
+    Resume(&'a serde_json::Value),
+}
+
 /// Fully validated in-memory view of a committed behavioural Parquet dataset.
 ///
 /// Event rows remain unique in memory. Subjects only store references to those

@@ -14,8 +14,10 @@ use crate::behavioural::codebook::action_id;
 /// v3 scoring contract. They never consume the training checkpoint RNG.
 pub const Z2_PRIOR_MARGINAL_SAMPLES: usize = 64;
 const VALIDATION_NOISE_SEED: u64 = 0x8c0a_f13e_61ad_90b7;
-const V13_CHECKPOINT: &str = "lechiffre.hierarchical.checkpoint.v13-cubic-bb-nll";
-const ADAPTIVE_CHECKPOINT: &str = "lechiffre.hierarchical.checkpoint.v14-episodic-joint.v2";
+const V13_CHECKPOINT: &str =
+    "lechiffre.hierarchical.checkpoint.v13-cubic-bb-nll-context-modulation.v1";
+const ADAPTIVE_CHECKPOINT: &str =
+    "lechiffre.hierarchical.checkpoint.v14-episodic-joint-context-modulation.v1";
 
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -606,9 +608,9 @@ impl HierarchicalTrainer {
     /// FNV-128 detects accidental model mismatches; it is not a cryptographic signature.
     pub fn model_id(&self) -> Result<String, HierarchicalTrainingError> {
         let version = if self.baseline_config.uses_isotropic_precision() {
-            "v14-episodic-joint"
+            "v14-episodic-joint-context-modulation"
         } else {
-            "v13-cubic-bb-nll"
+            "v13-cubic-bb-nll-context-modulation"
         };
         let data = serde_json::to_vec(&json!({
             "format":format!("lechiffre.hierarchical.model.{version}"),
@@ -2978,7 +2980,6 @@ enum SizingExportPartition {
 #[derive(Debug)]
 pub enum HierarchicalTrainingError {
     InvalidAdaptiveCampaign(String),
-    GradientDiagnosticTimeBudget,
     InvalidFisherGeometry(&'static str),
     InvalidConfiguration,
     InvalidSizingExport(String),
@@ -3028,9 +3029,6 @@ impl fmt::Display for HierarchicalTrainingError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidAdaptiveCampaign(message) => write!(f, "adaptive campaign: {message}"),
-            Self::GradientDiagnosticTimeBudget => {
-                write!(f, "gradient diagnostic exceeded its 600-second budget")
-            }
             Self::InvalidSizingExport(message) => write!(f, "invalid sizing export: {message}"),
             Self::InvalidCheckpoint(message) => write!(f, "checkpoint rejected: {message}"),
             Self::CheckpointAlreadyExists(path) => {

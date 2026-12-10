@@ -103,23 +103,6 @@ impl Scores {
         })
     }
 
-    pub(super) fn sum_value(self) -> Value {
-        let correct: u64 = self.confusion.iter().enumerate().map(|(i, r)| r[i]).sum();
-        json!({
-            "decisions": self.decisions,
-            "wager_decisions": self.wagers,
-            "correct": correct,
-            "accuracy": self.accuracy(),
-            "nll_action_sum": self.nll[0],
-            "nll_sizing_sum": self.nll[1],
-            "nll_timing_sum": self.nll[2],
-            "nll_joint_sum": self.nll[3],
-            "confusion_target_by_prediction": self.confusion,
-            "corrected_vs_z0": self.corrected,
-            "new_errors_vs_z0": self.new_errors,
-        })
-    }
-
     pub(super) fn value(self) -> Value {
         let div = self.decisions as f64;
         json!({

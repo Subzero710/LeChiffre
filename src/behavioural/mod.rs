@@ -39,7 +39,9 @@ pub use generator::{
     NeuralBehaviourGenerator, ScoringLoss, TimingDistribution, TrainingLoss, WagerBounds,
 };
 pub(crate) use generator::{
-    JointDistance, JointPrediction, JointProbe, ObjectiveGradient, gradient_components,
+    CausalEvaluation, CausalGradient, CausalPreparation, CausalPrepared, CausalWorkspace,
+    JointDistance, JointPrediction, JointProbe, ObjectiveGradient, direct_transition,
+    gradient_components,
 };
 pub use history::{BehaviourHistory, SubjectHand};
 pub use profile::{

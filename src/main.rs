@@ -968,52 +968,116 @@ fn replay_adaptive_blueprint_cli(args: &[String]) -> Result<(), String> {
     })
 }
 
-fn diagnose_gradient_field_cli(args: &[String]) -> Result<(), String> {
+fn train_causal_field_cli(args: &[String]) -> Result<(), String> {
     use lechiffre::datasets::behaviour_parquet_loader::{
-        AdaptiveBlueprintConfig, HierarchicalTrainer, VerifiedHandChronology,
+        CausalTrainingSource, HierarchicalTrainingError, VerifiedHandChronology,
     };
     use std::path::Path;
-
-    if args.len() != 13 {
-        return Err("usage: --diagnose-gradient-field <oracle|history|transfer> <checkpoint-7> <campaign-7> <checkpoint-4> <campaign-4> <checkpoint-5> <campaign-5> <parquet-dir> <manifest> <chronology> <new-report.jsonl>".into());
+    if args.len() != 8 {
+        return Err("usage: --train-causal-field <config.json> | --resume-causal-field <epoch.train.json> ; then <parquet-dir> <manifest.json> <chronology.json> <new-checkpoint.json> <new-training.jsonl>".into());
     }
-    let start = std::time::Instant::now();
-    let mode = &args[2];
-    let model7 = HierarchicalTrainer::load_checkpoint(&args[3]).map_err(|e| e.to_string())?;
-    let model4 = HierarchicalTrainer::load_checkpoint(&args[5]).map_err(|e| e.to_string())?;
-    let model5 = HierarchicalTrainer::load_checkpoint(&args[7]).map_err(|e| e.to_string())?;
-    let config = |path: &str| {
-        AdaptiveBlueprintConfig::from_value(&configuration_object(path)?).map_err(|e| e.to_string())
+    let checkpoint = Path::new(&args[6]);
+    let report = Path::new(&args[7]);
+    let name = checkpoint
+        .file_name()
+        .ok_or("invalid checkpoint name")?
+        .to_string_lossy();
+    let snapshots = checkpoint.with_file_name(format!("{name}.epochs"));
+    if checkpoint == report
+        || checkpoint.exists()
+        || report.exists()
+        || snapshots.exists()
+        || snapshots == report
+    {
+        return Err(
+            "causal training requires distinct new checkpoint/report/snapshot paths".into(),
+        );
+    }
+    let input = configuration_object(&args[2])?;
+    let source = if args[1] == "--resume-causal-field" {
+        CausalTrainingSource::Resume(&input)
+    } else {
+        CausalTrainingSource::Fresh(&input)
     };
-    let c7 = config(&args[4])?;
-    let c4 = config(&args[6])?;
-    let c5 = config(&args[8])?;
-    let dataset = BehaviourParquetDataset::open(&args[9]).map_err(|e| e.to_string())?;
-    let partitions = load_verified_partitions(&dataset, &args[10])?;
-    let chronology = VerifiedHandChronology::read(&args[11], &dataset, &partitions)
-        .map_err(|e| e.to_string())?;
-    let complete = commit_new_jsonl(Path::new(&args[12]), |writer| {
-        model7
-            .write_gradient_field_diagnostic(
-                [&model4, &model5],
-                [&c7, &c4, &c5],
-                &dataset,
+    let dataset = BehaviourParquetDataset::open(&args[3]).map_err(|e| e.to_string())?;
+    let partitions = load_verified_partitions(&dataset, &args[4])?;
+    let chronology =
+        VerifiedHandChronology::read(&args[5], &dataset, &partitions).map_err(|e| e.to_string())?;
+    std::fs::create_dir(&snapshots)
+        .map_err(|e| format!("cannot create {}: {e}", snapshots.display()))?;
+    let model = commit_new_jsonl(report, |writer| {
+        dataset
+            .train_causal_field(
                 &partitions,
                 &chronology,
-                mode,
+                source,
                 &mut replay_provider(&dataset),
                 writer,
-                start,
+                |epoch, model, training| {
+                    let train_path = snapshots.join(format!("epoch-{epoch:06}.train.json"));
+                    let model_path = snapshots.join(format!("epoch-{epoch:06}.json"));
+                    // Publish the full resumable state first; an interrupted inference
+                    // export never invalidates the training snapshot.
+                    commit_new_json(&train_path, training)
+                        .map_err(HierarchicalTrainingError::InvalidAdaptiveCampaign)?;
+                    commit_new_json(&model_path, model)
+                        .map_err(HierarchicalTrainingError::InvalidAdaptiveCampaign)?;
+                    Ok(())
+                },
             )
             .map_err(|e| e.to_string())
     })?;
-    if !complete {
-        return Err(format!(
-            "gradient diagnostic exceeded its 600-second budget; incomplete report published: {}",
-            args[12]
-        ));
+    commit_new_json(checkpoint, &model)
+}
+
+fn diagnose_causal_field_cli(args: &[String]) -> Result<(), String> {
+    use lechiffre::datasets::behaviour_parquet_loader::VerifiedHandChronology;
+    use std::path::Path;
+    if args.len() != 8 || !matches!(args[2].as_str(), "support" | "train") {
+        return Err("usage: --diagnose-causal-field <support|train> <checkpoint.json> <parquet-dir> <manifest.json> <chronology.json> <new-report.jsonl>".into());
     }
-    Ok(())
+    let scope = &args[2];
+    let checkpoint = configuration_object(&args[3])?;
+    let dataset = BehaviourParquetDataset::open(&args[4]).map_err(|e| e.to_string())?;
+    let partitions = load_verified_partitions(&dataset, &args[5])?;
+    let chronology =
+        VerifiedHandChronology::read(&args[6], &dataset, &partitions).map_err(|e| e.to_string())?;
+    commit_new_jsonl(Path::new(&args[7]), |writer| {
+        dataset
+            .diagnose_causal_field(
+                &partitions,
+                &chronology,
+                &checkpoint,
+                &mut replay_provider(&dataset),
+                writer,
+                scope,
+            )
+            .map_err(|e| e.to_string())
+    })
+}
+
+fn replay_causal_field_cli(args: &[String]) -> Result<(), String> {
+    use lechiffre::datasets::behaviour_parquet_loader::VerifiedHandChronology;
+    use std::path::Path;
+    if args.len() != 7 {
+        return Err("usage: --replay-causal-field <checkpoint.json> <parquet-dir> <manifest.json> <chronology.json> <new-report.jsonl>".into());
+    }
+    let checkpoint = configuration_object(&args[2])?;
+    let dataset = BehaviourParquetDataset::open(&args[3]).map_err(|e| e.to_string())?;
+    let partitions = load_verified_partitions(&dataset, &args[4])?;
+    let chronology =
+        VerifiedHandChronology::read(&args[5], &dataset, &partitions).map_err(|e| e.to_string())?;
+    commit_new_jsonl(Path::new(&args[6]), |writer| {
+        dataset
+            .replay_causal_field(
+                &partitions,
+                &chronology,
+                &checkpoint,
+                &mut replay_provider(&dataset),
+                writer,
+            )
+            .map_err(|e| e.to_string())
+    })
 }
 
 fn calibrate_adaptive_radius_cli(args: &[String]) -> Result<(), String> {
@@ -1716,7 +1780,9 @@ async fn main() {
             "--train-adaptive-blueprint" => Some(train_adaptive_blueprint_cli(&args)),
             "--calibrate-adaptive-radius" => Some(calibrate_adaptive_radius_cli(&args)),
             "--replay-adaptive-blueprint" => Some(replay_adaptive_blueprint_cli(&args)),
-            "--diagnose-gradient-field" => Some(diagnose_gradient_field_cli(&args)),
+            "--train-causal-field" | "--resume-causal-field" => Some(train_causal_field_cli(&args)),
+            "--replay-causal-field" => Some(replay_causal_field_cli(&args)),
+            "--diagnose-causal-field" => Some(diagnose_causal_field_cli(&args)),
             "--resume-behavioural" => Some(resume_hierarchical(&args)),
             "--evaluate-behavioural" => Some(evaluate_hierarchical(&args)),
             "--evaluate-blueprint" => Some(evaluate_blueprint_cli(&args)),
@@ -1984,41 +2050,6 @@ mod hierarchical_cli_tests {
         .unwrap();
         assert!(commit_new_jsonl(&path, |_| Ok(())).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}\n");
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn gradient_diagnostic_jsonl_publishes_explicit_incomplete_outcome() {
-        use std::io::Write;
-        let path = std::env::temp_dir().join(format!(
-            "lechiffre-gradient-diagnostic-{}.jsonl",
-            std::process::id()
-        ));
-        let complete = commit_new_jsonl(&path, |writer| {
-            writeln!(
-                writer,
-                "{}",
-                serde_json::json!({"record": "oracle_fit", "subject": 3})
-            )
-            .map_err(|e| e.to_string())?;
-            writeln!(
-                writer,
-                "{}",
-                serde_json::json!({"record": "summary", "complete": false, "reason": "time_budget"})
-            )
-            .map_err(|e| e.to_string())?;
-            Ok(false)
-        })
-        .unwrap();
-        assert!(!complete);
-        let report = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(report.lines().count(), 2);
-        let footer: serde_json::Value =
-            serde_json::from_str(report.lines().last().unwrap()).unwrap();
-        assert_eq!(footer["complete"], false);
-        assert_eq!(footer["reason"], "time_budget");
-        assert!(commit_new_jsonl(&path, |_| Ok(())).is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), report);
         std::fs::remove_file(path).unwrap();
     }
 

@@ -1,0 +1,7 @@
+{
+  "epochs": 100,
+  "held_out_subject_id": 7,
+  "seed": 42,
+  "generator_lr": 0.0005,
+  "z0_lr": 0.001
+}

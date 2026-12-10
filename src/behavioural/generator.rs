@@ -5,8 +5,13 @@
 //! Trainable reverse-mode gradients and Adam are implemented in Rust directly.
 
 mod campaign;
+mod causal;
 pub(crate) use campaign::{
     JointDistance, JointPrediction, JointProbe, ObjectiveGradient, gradient_components,
+};
+pub(crate) use causal::{
+    CausalEvaluation, CausalGradient, CausalPreparation, CausalPrepared, CausalWorkspace,
+    direct_transition,
 };
 
 use std::f64::consts::PI;
@@ -400,10 +405,12 @@ impl DenseLayer {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeneratorParameters {
-    pub state: DenseLayer,  // tanh(context || Z)
-    pub action: DenseLayer, // five action logits
-    pub sizing: DenseLayer, // all-in logit and shared BB-bin scorer coefficients
-    pub timing: DenseLayer, // conditional log1p(ms) normal mean and scale
+    pub state: DenseLayer,              // additive preactivation on context || Z
+    pub modulation_context: DenseLayer, // U_C C, bias fixed to zero
+    pub modulation_latent: DenseLayer,  // U_Z Z, bias fixed to zero
+    pub action: DenseLayer,             // five action logits
+    pub sizing: DenseLayer,             // all-in logit and shared BB-bin scorer coefficients
+    pub timing: DenseLayer,             // conditional log1p(ms) normal mean and scale
 }
 
 #[derive(Debug, Clone)]
@@ -525,6 +532,8 @@ impl GeneratorObservation {
 #[derive(Debug, Clone)]
 struct ForwardPass {
     input: Vec<f64>,
+    context_factor: Vec<f64>,
+    latent_factor: Vec<f64>,
     state: Vec<f64>,
     probabilities: [f64; ACTION_COUNT],
 }
@@ -541,6 +550,16 @@ impl NeuralBehaviourGenerator {
         if hidden < 2
             || latent.dimension() > 4096
             || parameters.state.input != input_width
+            || parameters.modulation_context.input != GENERATOR_CONTEXT_WIDTH
+            || parameters.modulation_latent.input != latent.dimension()
+            || parameters.modulation_context.output != hidden
+            || parameters.modulation_latent.output != hidden
+            || parameters
+                .modulation_context
+                .bias
+                .iter()
+                .chain(&parameters.modulation_latent.bias)
+                .any(|&b| b != 0.0)
             || parameters.action.input != hidden
             || parameters.action.output != ACTION_COUNT
             || parameters.sizing.input != hidden + GENERATOR_SIZING_WIDTH
@@ -584,10 +603,14 @@ impl NeuralBehaviourGenerator {
         let mut sizing = layer(&mut rng, input, sizing_outputs(hidden));
         sizing.weights[..input].copy_from_slice(&initial_allin.weights[2 * input..]);
         sizing.weights_f64[..input].copy_from_slice(&initial_allin.weights_f64[2 * input..]);
+        let modulation_context = layer(&mut rng, GENERATOR_CONTEXT_WIDTH, hidden);
+        let modulation_latent = layer(&mut rng, latent.dimension(), hidden);
         Self::new(
             latent,
             GeneratorParameters {
                 state,
+                modulation_context,
+                modulation_latent,
                 action,
                 sizing,
                 timing,
@@ -608,33 +631,109 @@ impl NeuralBehaviourGenerator {
     fn forward_features(
         &self,
         profile: &BehaviourProfile,
+        input: Vec<f64>,
+        legal: LegalActionSpace,
+    ) -> Result<ForwardPass, GeneratorError> {
+        let z = profile
+            .as_slice()
+            .iter()
+            .map(|&x| f64::from(x))
+            .collect::<Vec<_>>();
+        self.forward_features_f64(&z, input, legal)
+    }
+
+    fn forward_features_f64(
+        &self,
+        z: &[f64],
         mut input: Vec<f64>,
         legal: LegalActionSpace,
     ) -> Result<ForwardPass, GeneratorError> {
-        if profile.dimension() != self.latent.dimension() {
+        if z.len() != self.latent.dimension() {
             return Err(GeneratorError::WrongLatentDimension {
                 expected: self.latent.dimension(),
-                actual: profile.dimension(),
+                actual: z.len(),
             });
         }
         if input.len() != GENERATOR_CONTEXT_WIDTH {
             return Err(GeneratorError::InvalidEncodedObservation);
         }
-        input.extend(profile.as_slice().iter().map(|&x| f64::from(x)));
-        let state = self
-            .parameters
-            .state
-            .forward(&input)
-            .into_iter()
-            .map(f64::tanh)
-            .collect::<Vec<_>>();
+        if z.iter().any(|v| !v.is_finite()) {
+            return Err(GeneratorError::NonFiniteParameter);
+        }
+        input.extend_from_slice(z);
+        let (context, latent) = input.split_at(GENERATOR_CONTEXT_WIDTH);
+        let context_factor = self.parameters.modulation_context.forward(context);
+        let latent_factor = self.parameters.modulation_latent.forward(latent);
+        let mut state = self.parameters.state.forward(&input);
+        for ((h, &c), &z) in state.iter_mut().zip(&context_factor).zip(&latent_factor) {
+            let activation = *h + c * z;
+            if !activation.is_finite() {
+                return Err(GeneratorError::NonFiniteParameter);
+            }
+            *h = activation.tanh();
+        }
         let logits = self.parameters.action.forward(&state);
         let probabilities = masked_softmax(&logits, legal)?;
         Ok(ForwardPass {
             input,
+            context_factor,
+            latent_factor,
             state,
             probabilities,
         })
+    }
+
+    /// Backpropagate a derivative with respect to the preactivation of tanh.
+    /// Both projections are linear; their stored zero biases are not parameters.
+    fn state_backward(
+        &self,
+        pass: &ForwardPass,
+        delta: &[f64],
+        mut grads: Option<&mut Gradients>,
+        products: Option<&mut MatrixProducts>,
+    ) -> Result<Vec<f64>, GeneratorError> {
+        let (context, latent) = pass.input.split_at(GENERATOR_CONTEXT_WIDTH);
+        let dc: Vec<f64> = delta
+            .iter()
+            .zip(&pass.latent_factor)
+            .map(|(d, z)| d * z)
+            .collect();
+        let dz: Vec<f64> = delta
+            .iter()
+            .zip(&pass.context_factor)
+            .map(|(d, c)| d * c)
+            .collect();
+        if let Some(p) = products {
+            p.state.record(&pass.input, delta)?;
+            p.modulation_context.record(context, &dc)?;
+            p.modulation_latent.record(latent, &dz)?;
+        }
+        let mut input = self.parameters.state.backward(
+            &pass.input,
+            delta,
+            grads.as_deref_mut().map(|g| &mut g.state),
+        );
+        let gc = self.parameters.modulation_context.backward(
+            context,
+            &dc,
+            grads.as_deref_mut().map(|g| &mut g.modulation_context),
+        );
+        let gz = self.parameters.modulation_latent.backward(
+            latent,
+            &dz,
+            grads.as_deref_mut().map(|g| &mut g.modulation_latent),
+        );
+        if let Some(g) = grads {
+            g.modulation_context.bias.fill(0.0);
+            g.modulation_latent.bias.fill(0.0);
+        }
+        let (input_c, input_z) = input.split_at_mut(GENERATOR_CONTEXT_WIDTH);
+        add(input_c, &gc);
+        add(input_z, &gz);
+        if input.iter().any(|v| !v.is_finite()) {
+            return Err(GeneratorError::NonFiniteGradient);
+        }
+        Ok(input)
     }
 
     pub fn predict(
@@ -912,7 +1011,7 @@ fn sigmoid(x: f64) -> f64 {
     }
 }
 fn softplus(x: f64) -> f64 {
-    if x > 20.0 { x } else { (1.0 + x.exp()).ln() }
+    x.max(0.0) + (-x.abs()).exp().ln_1p()
 }
 fn close(x: f32, y: f32) -> bool {
     (x - y).abs() <= 1e-4 * x.abs().max(y.abs()).max(1.0)
@@ -1236,6 +1335,8 @@ impl LayerGradients {
 #[derive(Debug, Clone)]
 struct Gradients {
     state: LayerGradients,
+    modulation_context: LayerGradients,
+    modulation_latent: LayerGradients,
     action: LayerGradients,
     sizing: LayerGradients,
     timing: LayerGradients,
@@ -1244,6 +1345,8 @@ impl Gradients {
     fn new(p: &GeneratorParameters) -> Self {
         Self {
             state: LayerGradients::new(&p.state),
+            modulation_context: LayerGradients::new(&p.modulation_context),
+            modulation_latent: LayerGradients::new(&p.modulation_latent),
             action: LayerGradients::new(&p.action),
             sizing: LayerGradients::new(&p.sizing),
             timing: LayerGradients::new(&p.timing),
@@ -1284,6 +1387,14 @@ impl LayerProducts {
         layer: &DenseLayer,
         gradients: &mut LayerGradients,
     ) -> Result<(), GeneratorError> {
+        self.add_to_impl(layer, gradients, true)
+    }
+    fn add_to_impl(
+        &self,
+        layer: &DenseLayer,
+        gradients: &mut LayerGradients,
+        bias: bool,
+    ) -> Result<(), GeneratorError> {
         if self.rows == 0 {
             return Ok(()); // No observed target for this conditional head.
         }
@@ -1317,9 +1428,11 @@ impl LayerProducts {
                 n,
             );
         }
-        for row in self.deltas.chunks_exact(layer.output) {
-            for (b, &d) in gradients.bias.iter_mut().zip(row) {
-                *b += d;
+        if bias {
+            for row in self.deltas.chunks_exact(layer.output) {
+                for (b, &d) in gradients.bias.iter_mut().zip(row) {
+                    *b += d;
+                }
             }
         }
         if !gradients
@@ -1337,13 +1450,53 @@ impl LayerProducts {
 #[derive(Debug, Clone, Default)]
 struct MatrixProducts {
     state: LayerProducts,
+    modulation_context: LayerProducts,
+    modulation_latent: LayerProducts,
     action: LayerProducts,
     sizing: LayerProducts,
     timing: LayerProducts,
 }
 impl MatrixProducts {
+    fn clear_rows(&mut self) {
+        for p in [
+            &mut self.state,
+            &mut self.modulation_context,
+            &mut self.modulation_latent,
+            &mut self.action,
+            &mut self.sizing,
+            &mut self.timing,
+        ] {
+            p.rows = 0;
+            p.inputs.clear();
+            p.deltas.clear();
+        }
+    }
+    fn add_to_weights(
+        &self,
+        p: &GeneratorParameters,
+        g: &mut Gradients,
+    ) -> Result<(), GeneratorError> {
+        self.state.add_to_impl(&p.state, &mut g.state, false)?;
+        self.modulation_context.add_to_impl(
+            &p.modulation_context,
+            &mut g.modulation_context,
+            false,
+        )?;
+        self.modulation_latent.add_to_impl(
+            &p.modulation_latent,
+            &mut g.modulation_latent,
+            false,
+        )?;
+        self.action.add_to_impl(&p.action, &mut g.action, false)?;
+        self.sizing.add_to_impl(&p.sizing, &mut g.sizing, false)?;
+        self.timing.add_to_impl(&p.timing, &mut g.timing, false)?;
+        Ok(())
+    }
+
     fn append(&mut self, other: Self) {
         self.state.append(other.state);
+        self.modulation_context.append(other.modulation_context);
+        self.modulation_latent.append(other.modulation_latent);
         self.action.append(other.action);
         self.sizing.append(other.sizing);
         self.timing.append(other.timing);
@@ -1354,6 +1507,12 @@ impl MatrixProducts {
         grads: &mut Gradients,
     ) -> Result<(), GeneratorError> {
         self.state.add_to(&model.state, &mut grads.state)?;
+        self.modulation_context
+            .add_to(&model.modulation_context, &mut grads.modulation_context)?;
+        self.modulation_latent
+            .add_to(&model.modulation_latent, &mut grads.modulation_latent)?;
+        grads.modulation_context.bias.fill(0.0);
+        grads.modulation_latent.bias.fill(0.0);
         self.action.add_to(&model.action, &mut grads.action)?;
         self.sizing.add_to(&model.sizing, &mut grads.sizing)?;
         self.timing.add_to(&model.timing, &mut grads.timing)?;
@@ -1528,6 +1687,16 @@ impl GeneratorGradientBatch {
             }
         }
         sum_layer(&mut summed.state, &self.gradients.state, weight);
+        sum_layer(
+            &mut summed.modulation_context,
+            &self.gradients.modulation_context,
+            weight,
+        );
+        sum_layer(
+            &mut summed.modulation_latent,
+            &self.gradients.modulation_latent,
+            weight,
+        );
         sum_layer(&mut summed.action, &self.gradients.action, weight);
         sum_layer(&mut summed.sizing, &self.gradients.sizing, weight);
         sum_layer(&mut summed.timing, &self.gradients.timing, weight);
@@ -1554,6 +1723,8 @@ impl GeneratorGradientBatch {
             || !next_latent.iter().all(|value| value.is_finite())
             || ![
                 &summed.state,
+                &summed.modulation_context,
+                &summed.modulation_latent,
                 &summed.action,
                 &summed.sizing,
                 &summed.timing,
@@ -1606,6 +1777,8 @@ impl GeneratorGradientBatch {
         let n = self.total_weight;
         for layer in [
             &mut result.state,
+            &mut result.modulation_context,
+            &mut result.modulation_latent,
             &mut result.action,
             &mut result.sizing,
             &mut result.timing,
@@ -1847,7 +2020,7 @@ fn backprop_features(
             for (g, &s) in part.iter_mut().zip(&forward.state) {
                 *g *= 1.0 - s * s;
             }
-            let input = model.parameters.state.backward(&forward.input, part, None);
+            let input = model.state_backward(&forward, part, None, None)?;
             *part = input[GENERATOR_CONTEXT_WIDTH..].to_vec();
             if part.iter().any(|x| !x.is_finite()) {
                 return Err(GeneratorError::NonFiniteGradient);
@@ -1857,14 +2030,7 @@ fn backprop_features(
     for (g, &s) in state_gradient.iter_mut().zip(&forward.state) {
         *g *= 1.0 - s * s;
     }
-    if let Some(p) = products {
-        p.state.record(&forward.input, &state_gradient)?;
-    }
-    let input_gradient = model.parameters.state.backward(
-        &forward.input,
-        &state_gradient,
-        grads.map(|g| &mut g.state),
-    );
+    let input_gradient = model.state_backward(&forward, &state_gradient, grads, products)?;
     let latent_gradient = input_gradient[GENERATOR_CONTEXT_WIDTH..]
         .iter()
         .map(|&x| x as f32)
@@ -2077,6 +2243,9 @@ fn adam_value(
     }
     *m = 0.9 * *m + 0.1 * grad;
     *v = 0.999 * *v + 0.001 * grad * grad;
+    if !m.is_finite() || !v.is_finite() {
+        return Err(GeneratorError::NonFiniteGradient);
+    }
     let updated =
         f64::from(*weight) - rate * (*m / correction1) / ((*v / correction2).sqrt() + 1e-8);
     if !updated.is_finite() || updated.abs() > f64::from(f32::MAX) {
@@ -2088,6 +2257,8 @@ fn adam_value(
 #[derive(Debug, Clone)]
 struct AdamMoments {
     state: LayerMoments,
+    modulation_context: LayerMoments,
+    modulation_latent: LayerMoments,
     action: LayerMoments,
     sizing: LayerMoments,
     timing: LayerMoments,
@@ -2095,6 +2266,8 @@ struct AdamMoments {
 impl AdamMoments {
     fn matches(&self, p: &GeneratorParameters) -> bool {
         self.state.matches(&p.state)
+            && self.modulation_context.matches(&p.modulation_context)
+            && self.modulation_latent.matches(&p.modulation_latent)
             && self.action.matches(&p.action)
             && self.sizing.matches(&p.sizing)
             && self.timing.matches(&p.timing)
@@ -2102,6 +2275,8 @@ impl AdamMoments {
     fn new(p: &GeneratorParameters) -> Self {
         Self {
             state: LayerMoments::new(&p.state),
+            modulation_context: LayerMoments::new(&p.modulation_context),
+            modulation_latent: LayerMoments::new(&p.modulation_latent),
             action: LayerMoments::new(&p.action),
             sizing: LayerMoments::new(&p.sizing),
             timing: LayerMoments::new(&p.timing),
@@ -2117,6 +2292,20 @@ impl AdamMoments {
         let c1 = 1.0 - 0.9f64.powf(step as f64);
         let c2 = 1.0 - 0.999f64.powf(step as f64);
         self.state.update(&mut p.state, &g.state, rate, c1, c2)?;
+        self.modulation_context.update(
+            &mut p.modulation_context,
+            &g.modulation_context,
+            rate,
+            c1,
+            c2,
+        )?;
+        self.modulation_latent.update(
+            &mut p.modulation_latent,
+            &g.modulation_latent,
+            rate,
+            c1,
+            c2,
+        )?;
         self.action.update(&mut p.action, &g.action, rate, c1, c2)?;
         self.sizing.update(&mut p.sizing, &g.sizing, rate, c1, c2)?;
         self.timing.update(&mut p.timing, &g.timing, rate, c1, c2)?;
@@ -2316,7 +2505,7 @@ impl NeuralBehaviourGenerator {
         for (g, &v) in state.iter_mut().zip(&pass.state) {
             *g *= 1.0 - v * v;
         }
-        let input = self.parameters.state.backward(&pass.input, &state, None);
+        let input = self.state_backward(&pass, &state, None, None)?;
         if input.iter().any(|x| !x.is_finite()) {
             return Err(GeneratorError::NonFiniteGradient);
         }
@@ -2361,7 +2550,7 @@ impl NeuralBehaviourGenerator {
             for (g, &v) in state.iter_mut().zip(&pass.state) {
                 *g *= 1.0 - v * v;
             }
-            let input = self.parameters.state.backward(&pass.input, &state, None);
+            let input = self.state_backward(&pass, &state, None, None)?;
             if input.iter().any(|x| !x.is_finite()) {
                 return Err(GeneratorError::NonFiniteGradient);
             }
@@ -2518,19 +2707,34 @@ impl NeuralBehaviourGenerator {
     pub(crate) fn checkpoint_value(&self) -> Value {
         json!({"dimension":self.latent.dimension(),
                "state":dense_value(&self.parameters.state),
+               "modulation_context":dense_value(&self.parameters.modulation_context),
+               "modulation_latent":dense_value(&self.parameters.modulation_latent),
                "action":dense_value(&self.parameters.action),
                "sizing":dense_value(&self.parameters.sizing),
                "timing":dense_value(&self.parameters.timing)})
     }
 
     pub(crate) fn from_checkpoint(value: &Value) -> Result<Self, String> {
-        exact_keys(value, &["dimension", "state", "action", "sizing", "timing"])?;
+        exact_keys(
+            value,
+            &[
+                "dimension",
+                "state",
+                "modulation_context",
+                "modulation_latent",
+                "action",
+                "sizing",
+                "timing",
+            ],
+        )?;
         let config = BehaviourLatentConfig::new(dimension(&value["dimension"])?)
             .map_err(|e| e.to_string())?;
         Self::new(
             config,
             GeneratorParameters {
                 state: dense_from_value(&value["state"])?,
+                modulation_context: dense_from_value(&value["modulation_context"])?,
+                modulation_latent: dense_from_value(&value["modulation_latent"])?,
                 action: dense_from_value(&value["action"])?,
                 sizing: dense_from_value(&value["sizing"])?,
                 timing: dense_from_value(&value["timing"])?,
@@ -2563,6 +2767,8 @@ impl Adam {
     pub(crate) fn checkpoint_value(&self) -> Value {
         json!({"learning_rate":self.learning_rate,"steps":self.step,
             "state":self.moments.state.checkpoint_value(),
+            "modulation_context":self.moments.modulation_context.checkpoint_value(),
+            "modulation_latent":self.moments.modulation_latent.checkpoint_value(),
             "action":self.moments.action.checkpoint_value(),
             "sizing":self.moments.sizing.checkpoint_value(),
             "timing":self.moments.timing.checkpoint_value()})
@@ -2577,6 +2783,8 @@ impl Adam {
                 "learning_rate",
                 "steps",
                 "state",
+                "modulation_context",
+                "modulation_latent",
                 "action",
                 "sizing",
                 "timing",
@@ -2587,10 +2795,26 @@ impl Adam {
         optimizer.step = unsigned(&value["steps"])?;
         optimizer.moments = AdamMoments {
             state: LayerMoments::from_checkpoint(&value["state"], &model.parameters.state)?,
+            modulation_context: LayerMoments::from_checkpoint(
+                &value["modulation_context"],
+                &model.parameters.modulation_context,
+            )?,
+            modulation_latent: LayerMoments::from_checkpoint(
+                &value["modulation_latent"],
+                &model.parameters.modulation_latent,
+            )?,
             action: LayerMoments::from_checkpoint(&value["action"], &model.parameters.action)?,
             sizing: LayerMoments::from_checkpoint(&value["sizing"], &model.parameters.sizing)?,
             timing: LayerMoments::from_checkpoint(&value["timing"], &model.parameters.timing)?,
         };
+        for m in [
+            &optimizer.moments.modulation_context,
+            &optimizer.moments.modulation_latent,
+        ] {
+            if m.mb.iter().chain(&m.vb).any(|&x| x != 0.0) {
+                return Err("invalid nonzero moments for fixed modulation bias".into());
+            }
+        }
         Ok(optimizer)
     }
 }
@@ -3150,6 +3374,8 @@ mod tests {
         let (context_values, context_present) = encode_context(&context);
         let mut g = model();
         let mut expected_g = g.clone();
+        let before = g.parameters().clone();
+        let z = g.latent_config().profile(vec![0.25, -0.5]).unwrap();
         let mut opt = Adam::new(&g, 0.001).unwrap();
         let mut expected_opt = opt.clone();
         let mut batch = GeneratorGradientBatch::new(&g);
@@ -3164,10 +3390,10 @@ mod tests {
             };
             assert_eq!(
                 batch
-                    .accumulate_snapshot_encoded(&profile(), &observation, &legal())
+                    .accumulate_snapshot_encoded(&z, &observation, &legal())
                     .unwrap(),
                 expected
-                    .accumulate_encoded(&expected_g, &profile(), &observation, &legal())
+                    .accumulate_encoded(&expected_g, &z, &observation, &legal())
                     .unwrap()
             );
         }
@@ -3175,6 +3401,8 @@ mod tests {
         let b = expected.averaged_gradients().unwrap();
         for (a, b) in [
             (&a.state, &b.state),
+            (&a.modulation_context, &b.modulation_context),
+            (&a.modulation_latent, &b.modulation_latent),
             (&a.action, &b.action),
             (&a.sizing, &b.sizing),
             (&a.timing, &b.timing),
@@ -3194,6 +3422,14 @@ mod tests {
         );
         for (a, b) in [
             (&g.parameters.state, &expected_g.parameters.state),
+            (
+                &g.parameters.modulation_context,
+                &expected_g.parameters.modulation_context,
+            ),
+            (
+                &g.parameters.modulation_latent,
+                &expected_g.parameters.modulation_latent,
+            ),
             (&g.parameters.action, &expected_g.parameters.action),
             (&g.parameters.sizing, &expected_g.parameters.sizing),
             (&g.parameters.timing, &expected_g.parameters.timing),
@@ -3214,6 +3450,22 @@ mod tests {
             );
         }
         assert_eq!(opt.steps(), expected_opt.steps());
+        assert_ne!(
+            g.parameters.modulation_context.weights(),
+            before.modulation_context.weights()
+        );
+        assert_ne!(
+            g.parameters.modulation_latent.weights(),
+            before.modulation_latent.weights()
+        );
+        assert!(
+            g.parameters
+                .modulation_context
+                .biases()
+                .iter()
+                .chain(g.parameters.modulation_latent.biases())
+                .all(|&b| b == 0.0)
+        );
     }
 
     #[test]
@@ -3247,6 +3499,8 @@ mod tests {
         let b = repeated.averaged_gradients().unwrap();
         for (a, b) in [
             (&a.state, &b.state),
+            (&a.modulation_context, &b.modulation_context),
+            (&a.modulation_latent, &b.modulation_latent),
             (&a.action, &b.action),
             (&a.sizing, &b.sizing),
             (&a.timing, &b.timing),
@@ -3830,6 +4084,126 @@ mod tests {
             .total;
         assert!(final_loss < initial, "{final_loss} >= {initial}");
         assert_eq!(adam.steps(), 150);
+    }
+
+    #[test]
+    fn modulation_can_reverse_action_margin_shift_by_context() {
+        let config = BehaviourLatentConfig::new(2).unwrap();
+        let mut p = model().parameters().clone();
+        let h = p.state.output_width();
+        let mut wc = vec![0.0; h * GENERATOR_CONTEXT_WIDTH];
+        wc[0] = 1.0;
+        wc[1] = -1.0;
+        let mut wz = vec![0.0; h * 2];
+        wz[0] = 1.0;
+        p.state = DenseLayer::new(
+            GENERATOR_CONTEXT_WIDTH + 2,
+            h,
+            vec![0.0; h * (GENERATOR_CONTEXT_WIDTH + 2)],
+            vec![0.0; h],
+        )
+        .unwrap();
+        p.modulation_context =
+            DenseLayer::new(GENERATOR_CONTEXT_WIDTH, h, wc, vec![0.0; h]).unwrap();
+        p.modulation_latent = DenseLayer::new(2, h, wz, vec![0.0; h]).unwrap();
+        let mut action = vec![0.0; ACTION_COUNT * h];
+        action[usize::from(action_id(ActionKind::Fold)) * h] = 1.0;
+        action[usize::from(action_id(ActionKind::Call)) * h] = -1.0;
+        p.action = DenseLayer::new(h, ACTION_COUNT, action, vec![0.0; ACTION_COUNT]).unwrap();
+        let g = NeuralBehaviourGenerator::new(config, p).unwrap();
+        let z0 = config.profile(vec![0.0, 0.0]).unwrap();
+        let z1 = config.profile(vec![0.5, 0.0]).unwrap();
+        let mut a = vec![0.0; GENERATOR_CONTEXT_WIDTH];
+        let mut b = a.clone();
+        a[0] = 1.0;
+        b[1] = 1.0;
+        let legal = LegalActionSpace {
+            fold: true,
+            check: false,
+            call: true,
+            bet: None,
+            raise: None,
+        };
+        let margin = |c: Vec<f64>, z: &BehaviourProfile| {
+            let f = g.forward_features(z, c, legal).unwrap();
+            f.probabilities[usize::from(action_id(ActionKind::Fold))].ln()
+                - f.probabilities[usize::from(action_id(ActionKind::Call))].ln()
+        };
+        assert_eq!(margin(a.clone(), &z0), 0.0);
+        assert_eq!(margin(b.clone(), &z0), 0.0);
+        assert!(margin(a, &z1) > 0.0);
+        assert!(margin(b, &z1) < 0.0);
+    }
+
+    #[test]
+    fn modulation_weights_match_finite_differences_and_checkpoint_is_strict() {
+        let g = model();
+        let z = g.latent_config().profile(vec![0.25, -0.5]).unwrap();
+        let observed = observed_bet(5.0);
+        let (_, gradient) = loss_gradients(&g, &z, &ctx(), legal(), &observed).unwrap();
+        for (is_context, analytic) in [
+            (true, &gradient.modulation_context),
+            (false, &gradient.modulation_latent),
+        ] {
+            let index = analytic
+                .weights
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+                .unwrap()
+                .0;
+            assert!(analytic.weights[index].abs() > 0.0);
+            assert!(analytic.bias.iter().all(|&x| x == 0.0));
+            let shifted = |delta: f32| {
+                let mut p = g.parameters().clone();
+                let layer = if is_context {
+                    &mut p.modulation_context
+                } else {
+                    &mut p.modulation_latent
+                };
+                let mut w = layer.weights().to_vec();
+                w[index] += delta;
+                let coordinate = w[index];
+                *layer = DenseLayer::new(
+                    layer.input_width(),
+                    layer.output_width(),
+                    w,
+                    layer.biases().to_vec(),
+                )
+                .unwrap();
+                let changed = NeuralBehaviourGenerator::new(g.latent_config(), p).unwrap();
+                (
+                    loss_gradients(&changed, &z, &ctx(), legal(), &observed)
+                        .unwrap()
+                        .0
+                        .total,
+                    coordinate,
+                )
+            };
+            let (hi, xhi) = shifted(0.001);
+            let (lo, xlo) = shifted(-0.001);
+            let numeric = (hi - lo) / (f64::from(xhi) - f64::from(xlo));
+            assert!((numeric - analytic.weights[index]).abs() < 1e-3 * (1.0 + numeric.abs()));
+        }
+        let zero = g.forward(&profile(), &ctx(), legal()).unwrap();
+        let additive: Vec<f64> = g
+            .parameters
+            .state
+            .forward(&zero.input)
+            .into_iter()
+            .map(f64::tanh)
+            .collect();
+        assert_eq!(zero.state, additive);
+        let checkpoint = g.checkpoint_value();
+        assert_eq!(
+            NeuralBehaviourGenerator::from_checkpoint(&checkpoint)
+                .unwrap()
+                .parameters(),
+            g.parameters()
+        );
+        let mut invalid = checkpoint;
+        invalid.as_object_mut().unwrap().remove("modulation_latent");
+        assert!(NeuralBehaviourGenerator::from_checkpoint(&invalid).is_err());
     }
 
     #[test]
