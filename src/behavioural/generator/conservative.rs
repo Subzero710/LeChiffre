@@ -44,6 +44,8 @@ fn conservative_action_probabilities(
     Ok((p, derivative))
 }
 
+mod joint_capacity;
+
 type ConservativeActionInputs = (
     [f64; ACTION_COUNT],
     [f64; ACTION_COUNT],

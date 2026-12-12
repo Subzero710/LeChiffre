@@ -121,6 +121,56 @@ impl HierarchicalTrainer {
         stride: usize,
         provider: &mut P,
     ) -> Result<Value, HierarchicalTrainingError> {
+        self.run_conservative_action_mirror(
+            dataset, partitions, chronology, sigma, previous, epochs, gain_rate, samples, stride,
+            false, provider,
+        )
+    }
+
+    /// Read-only joint capacity of the action-preserving conditional contrast.
+    #[allow(clippy::too_many_arguments)]
+    pub fn diagnose_z0_conservative_joint_capacity<P: ExactLegalityProvider>(
+        &self,
+        dataset: &BehaviourParquetDataset,
+        partitions: &DatasetPartitions,
+        chronology: &VerifiedHandChronology,
+        sigma: f64,
+        previous: &Value,
+        gain_rate: f64,
+        samples: usize,
+        stride: usize,
+        provider: &mut P,
+    ) -> Result<Value, HierarchicalTrainingError> {
+        self.run_conservative_action_mirror(
+            dataset,
+            partitions,
+            chronology,
+            sigma,
+            Some(previous),
+            0,
+            gain_rate,
+            samples,
+            stride,
+            true,
+            provider,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_conservative_action_mirror<P: ExactLegalityProvider>(
+        &self,
+        dataset: &BehaviourParquetDataset,
+        partitions: &DatasetPartitions,
+        chronology: &VerifiedHandChronology,
+        sigma: f64,
+        previous: Option<&Value>,
+        epochs: usize,
+        gain_rate: f64,
+        samples: usize,
+        stride: usize,
+        joint_capacity: bool,
+        provider: &mut P,
+    ) -> Result<Value, HierarchicalTrainingError> {
         self.check_evaluation_dataset(dataset, partitions)?;
         chronology.check(dataset, partitions)?;
         if !NeuralBehaviourAnalyzer::supports_constant_std(sigma)
@@ -410,10 +460,16 @@ impl HierarchicalTrainer {
                 "train_action_information_nats": train_information / n,
             }));
         }
-        let validation = self.evaluate_conservative_action(
-            dataset, partitions, &baseline, &prior, &analyzer, gain.theta, sigma, samples, stride,
-            provider,
-        )?;
+        let validation = if joint_capacity {
+            self.evaluate_conservative_joint_capacity(
+                dataset, partitions, &baseline, gain.theta, sigma, samples, stride, provider,
+            )?
+        } else {
+            self.evaluate_conservative_action(
+                dataset, partitions, &baseline, &prior, &analyzer, gain.theta, sigma, samples,
+                stride, provider,
+            )?
+        };
         if self.frozen_state_id()? != frozen_id
             || self.model_id()? != source_id
             || analyzer.fixed_prior() != Some((sigma, contract.as_str()))

@@ -571,6 +571,128 @@ impl HierarchicalTrainer {
     }
 }
 
+// Read-only capacity diagnostic; no Analyzer inference or optimizer update.
+#[derive(Default)]
+struct JointCapacity {
+    pairs: usize,
+    sum: [f64; 4],
+    max_tv: f64,
+    max_action_error: f64,
+}
+
+impl JointCapacity {
+    fn add(&mut self, values: [f64; 6]) {
+        self.pairs += 1;
+        for (sum, value) in self.sum.iter_mut().zip(values) {
+            *sum += value;
+        }
+        self.max_tv = self.max_tv.max(values[4]);
+        self.max_action_error = self.max_action_error.max(values[5]);
+    }
+
+    fn report(
+        &self,
+        contexts: usize,
+        particles: usize,
+    ) -> Result<Value, HierarchicalTrainingError> {
+        if contexts == 0 || contexts.checked_mul(particles / 2) != Some(self.pairs) {
+            return Err(HierarchicalTrainingError::InvalidConfiguration);
+        }
+        let [action, action_size, joint, overflow] = self.sum.map(|v| v / self.pairs as f64);
+        if ![action, action_size, joint, overflow]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return Err(HierarchicalTrainingError::NonFiniteUpdate);
+        }
+        Ok(json!({
+            "contexts": contexts, "particles": particles,
+            "action_information_nats": action,
+            "action_sizing_information_nats": action_size,
+            "joint_cell_information_nats": joint,
+            "conditional_sizing_information_nats": action_size - action,
+            "conditional_timing_cell_information_nats": joint - action_size,
+            "additional_joint_cell_information_nats": joint - action,
+            "antithetic_information_upper_bound_nats": std::f64::consts::LN_2,
+            "additional_information_upper_bound_nats": std::f64::consts::LN_2 - action,
+            "reference_timing_overflow_mass": overflow,
+            "max_joint_pair_conservation_tv": self.max_tv,
+            "max_per_sign_action_mass_error": self.max_action_error,
+        }))
+    }
+}
+
+impl HierarchicalTrainer {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn evaluate_conservative_joint_capacity<P: ExactLegalityProvider>(
+        &self,
+        dataset: &BehaviourParquetDataset,
+        partitions: &DatasetPartitions,
+        baseline: &PlayerBaseline,
+        theta: f64,
+        sigma: f64,
+        samples: usize,
+        stride: usize,
+        provider: &mut P,
+    ) -> Result<Value, HierarchicalTrainingError> {
+        selected_subjects(dataset, &self.last_subjects)?;
+        let z0 = baseline.profile();
+        let mut integration = NoiseStream::new(PARTICLE_SEED)?;
+        let mut half = JointCapacity::default();
+        let mut full = JointCapacity::default();
+        let mut contexts = 0usize;
+        let mut scanned = 0usize;
+        for &id in &self.last_subjects {
+            let memberships = dataset
+                .subjects
+                .get(&id)
+                .ok_or(HierarchicalTrainingError::UnknownSubject(id))?;
+            let mut subject_scanned = 0usize;
+            for membership in memberships {
+                let hand = &dataset.hands[membership.hand_slot];
+                if !partitions.contains_evaluation(EvaluationPartition::Validation, hand.hand_index)
+                {
+                    continue;
+                }
+                let observed = hand.materialize(membership.subject_position);
+                for row in subject_decisions(&observed) {
+                    let selected = subject_scanned.is_multiple_of(stride);
+                    subject_scanned += 1;
+                    scanned += 1;
+                    if !selected {
+                        continue;
+                    }
+                    let real = decode_decision(&observed, row)?;
+                    let legal = lookup(provider, id, &observed, row)?;
+                    for pair in 0..samples / 2 {
+                        let offset = offsets(&integration.sample(z0.dimension()), sigma);
+                        let values = self
+                            .generator
+                            .conservative_joint_capacity_pair(z0, &offset, &real, &legal, theta)?;
+                        full.add(values);
+                        if pair < samples / 4 {
+                            half.add(values);
+                        }
+                    }
+                    contexts += 1;
+                }
+            }
+        }
+        Ok(json!({
+            "partition": "validation", "decisions": contexts,
+            "scanned_validation_decisions": scanned, "stride": stride,
+            "particle_seed": PARTICLE_SEED, "action_gain": theta.exp(),
+            "definition": "saturated_centered_joint_conditional_contrast_preserving_C2_action",
+            "sizing_partition": "every_executable_0.1_BB_bin_and_all_in_atom",
+            "timing_partition": "rounded_reference_median_lower_or_equal_upper_and_u32_overflow",
+            "overflow_is_error_event_not_observed_action": true,
+            "overflow_conditional_mass_per_action_preserved": true,
+            "half": half.report(contexts, samples / 2)?,
+            "full": full.report(contexts, samples)?,
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

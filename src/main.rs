@@ -923,6 +923,61 @@ fn train_z0_conservative_action_mirror_cli(args: &[String]) -> Result<(), String
     Ok(())
 }
 
+fn diagnose_z0_conservative_joint_capacity_cli(args: &[String]) -> Result<(), String> {
+    use lechiffre::datasets::behaviour_parquet_loader::{
+        HierarchicalTrainer, VerifiedHandChronology,
+    };
+    if args.len() != 10 {
+        return Err("usage: --diagnose-z0-conservative-joint-capacity <original> <parquet> <manifest> <chronology> <experiment> <particles> <stride> <new-report>".into());
+    }
+    let output = std::path::Path::new(&args[9]);
+    if output.exists() {
+        return Err(format!("output already exists: {}", output.display()));
+    }
+    let previous: serde_json::Value =
+        serde_json::from_reader(std::fs::File::open(&args[6]).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    let sigma = previous["sigma"]
+        .as_f64()
+        .ok_or("missing experiment sigma")?;
+    let rate = previous["state"]["gain_learning_rate"]
+        .as_f64()
+        .ok_or("missing experiment gain rate")?;
+    let samples = args[7]
+        .parse::<usize>()
+        .map_err(|_| "invalid particle count")?;
+    let stride = args[8]
+        .parse::<usize>()
+        .map_err(|_| "invalid Validation stride")?;
+    let model = HierarchicalTrainer::load_checkpoint(&args[2]).map_err(|e| e.to_string())?;
+    let dataset = BehaviourParquetDataset::open(&args[3]).map_err(|e| e.to_string())?;
+    let partitions = load_verified_partitions(&dataset, &args[4])?;
+    let chronology =
+        VerifiedHandChronology::read(&args[5], &dataset, &partitions).map_err(|e| e.to_string())?;
+    let mut report = model
+        .diagnose_z0_conservative_joint_capacity(
+            &dataset,
+            &partitions,
+            &chronology,
+            sigma,
+            &previous,
+            rate,
+            samples,
+            stride,
+            &mut replay_provider(&dataset),
+        )
+        .map_err(|e| e.to_string())?;
+    report["format"] = serde_json::json!("lechiffre.behavioural.conservative-joint-capacity.v1");
+    report
+        .as_object_mut()
+        .ok_or("invalid diagnostic object")?
+        .remove("state");
+    commit_new_json(output, &report)?;
+    println!("{}", report["validation"]);
+    println!("report={}", output.display());
+    Ok(())
+}
+
 fn train_adaptive_blueprint_cli(args: &[String]) -> Result<(), String> {
     use lechiffre::behavioural::BaselineAdaptationConfig;
     use lechiffre::datasets::behaviour_parquet_loader::{
@@ -1756,6 +1811,9 @@ async fn main() {
             | "--resume-z0-conservative-action-mirror"
             | "--diagnose-z0-conservative-action-mirror" => {
                 Some(train_z0_conservative_action_mirror_cli(&args))
+            }
+            "--diagnose-z0-conservative-joint-capacity" => {
+                Some(diagnose_z0_conservative_joint_capacity_cli(&args))
             }
             "--calibrate-adaptive-radius" => Some(calibrate_adaptive_radius_cli(&args)),
             "--replay-adaptive-blueprint" => Some(replay_adaptive_blueprint_cli(&args)),
