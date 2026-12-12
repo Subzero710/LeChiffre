@@ -5,6 +5,7 @@
 //! Trainable reverse-mode gradients and Adam are implemented in Rust directly.
 
 mod campaign;
+mod conservative;
 pub(crate) use campaign::{
     JointDistance, JointPrediction, JointProbe, ObjectiveGradient, gradient_components,
 };

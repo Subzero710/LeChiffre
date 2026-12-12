@@ -29,6 +29,17 @@ pub struct BehaviourPosterior {
 }
 
 impl BehaviourPosterior {
+    /// Construct a diagonal Gaussian from explicit moments.
+    pub(crate) fn from_moments(mean: Vec<f64>, std: Vec<f64>) -> Result<Self, AnalyzerError> {
+        if mean.is_empty() || mean.len() != std.len() {
+            return Err(AnalyzerError::InvalidShape);
+        }
+        if mean.iter().any(|v| !v.is_finite()) || std.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+            return Err(AnalyzerError::NonFiniteOutput);
+        }
+        Ok(Self { mean, std })
+    }
+
     pub fn mean(&self) -> &[f64] {
         &self.mean
     }
@@ -119,6 +130,7 @@ pub struct AnalyzerParameters {
 pub struct NeuralBehaviourAnalyzer {
     latent: BehaviourLatentConfig,
     parameters: AnalyzerParameters,
+    fixed_prior: Option<(f64, String)>,
 }
 
 #[derive(Debug)]
@@ -131,6 +143,13 @@ struct DecisionPass {
 }
 
 impl NeuralBehaviourAnalyzer {
+    /// Interior of the standard-deviation range of the constant Gaussian head.
+    pub(crate) fn supports_constant_std(std: f64) -> bool {
+        std.is_finite()
+            && std > (LOG_STD_CENTER - LOG_STD_RANGE).exp()
+            && std < (LOG_STD_CENTER + LOG_STD_RANGE).exp()
+    }
+
     pub fn new(
         latent: BehaviourLatentConfig,
         parameters: AnalyzerParameters,
@@ -147,7 +166,11 @@ impl NeuralBehaviourAnalyzer {
         {
             return Err(AnalyzerError::InvalidShape);
         }
-        Ok(Self { latent, parameters })
+        Ok(Self {
+            latent,
+            parameters,
+            fixed_prior: None,
+        })
     }
 
     pub fn initialize(
@@ -179,6 +202,43 @@ impl NeuralBehaviourAnalyzer {
                 posterior: new_layer(hidden + 2 * latent.dimension() + 2, latent.dimension() * 2)?,
             },
         )
+    }
+
+    /// Fixed pre-action law, bound to the validated prior contract.
+    pub(crate) fn fixed_prior(&self) -> Option<(f64, &str)> {
+        self.fixed_prior
+            .as_ref()
+            .map(|(sigma, id)| (*sigma, id.as_str()))
+    }
+
+    /// Initialize a fresh state network and a constant posterior head at Z0.
+    /// The pre-action law is independent of every trainable parameter.
+    pub(crate) fn initialize_fixed_prior(
+        latent: BehaviourLatentConfig,
+        hidden: usize,
+        seed: u64,
+        centre: &BehaviourProfile,
+        sigma: f64,
+        contract_id: String,
+    ) -> Result<Self, AnalyzerError> {
+        if centre.dimension() != latent.dimension()
+            || !Self::supports_constant_std(sigma)
+            || contract_id.len() != 32
+            || !contract_id.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(AnalyzerError::InvalidInitialization);
+        }
+        let mut model = Self::initialize(latent, hidden, seed)?;
+        let dim = latent.dimension();
+        let input = model.parameters.posterior.input_width();
+        let raw_std = ((sigma.ln() - LOG_STD_CENTER) / LOG_STD_RANGE).atanh() as f32;
+        let mut bias = centre.as_slice().to_vec();
+        bias.extend(vec![raw_std; dim]);
+        model.parameters.posterior =
+            DenseLayer::new(input, 2 * dim, vec![0.0; input * 2 * dim], bias)
+                .map_err(|_| AnalyzerError::InvalidShape)?;
+        model.fixed_prior = Some((sigma, contract_id));
+        Ok(model)
     }
 
     pub fn parameters(&self) -> &AnalyzerParameters {
@@ -215,6 +275,20 @@ impl NeuralBehaviourAnalyzer {
         baseline: &PlayerBaseline,
         observed: bool,
     ) -> Result<BehaviourPosterior, AnalyzerError> {
+        if !observed && let Some((sigma, _)) = self.fixed_prior() {
+            if baseline.profile().dimension() != self.latent.dimension() {
+                return Err(AnalyzerError::InvalidBaselineDimension);
+            }
+            return BehaviourPosterior::from_moments(
+                baseline
+                    .profile()
+                    .as_slice()
+                    .iter()
+                    .map(|&v| f64::from(v))
+                    .collect(),
+                vec![sigma; self.latent.dimension()],
+            );
+        }
         Ok(self
             .decision_pass(features.to_vec(), baseline, observed)?
             .posterior)
@@ -292,8 +366,12 @@ impl NeuralBehaviourAnalyzer {
     }
 
     pub(crate) fn checkpoint_value(&self) -> Value {
-        json!({"dimension":self.latent.dimension(), "state":dense_value(&self.parameters.state),
-               "posterior":dense_value(&self.parameters.posterior)})
+        let mut value = json!({"dimension":self.latent.dimension(), "state":dense_value(&self.parameters.state),
+               "posterior":dense_value(&self.parameters.posterior)});
+        if let Some((sigma, contract_id)) = self.fixed_prior() {
+            value["fixed_prior"] = json!({"sigma": sigma, "contract_id": contract_id});
+        }
+        value
     }
 
     pub(crate) fn from_checkpoint(value: &Value) -> Result<Self, String> {
@@ -308,6 +386,29 @@ impl NeuralBehaviourAnalyzer {
             },
         )
         .map_err(|e| e.to_string())
+    }
+
+    /// The fixed-prior Analyzer is only loadable through its explicit contract.
+    pub(crate) fn from_fixed_prior_checkpoint(value: &Value) -> Result<Self, String> {
+        exact_keys(value, &["dimension", "state", "posterior", "fixed_prior"])?;
+        let mut ordinary = value.clone();
+        let fixed = ordinary
+            .as_object_mut()
+            .ok_or("invalid Analyzer object")?
+            .remove("fixed_prior")
+            .ok_or("missing fixed prior contract")?;
+        exact_keys(&fixed, &["sigma", "contract_id"])?;
+        let sigma = number(&fixed["sigma"])?;
+        let id = fixed["contract_id"]
+            .as_str()
+            .filter(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+            .ok_or("invalid fixed prior contract id")?;
+        if !Self::supports_constant_std(sigma) {
+            return Err("invalid fixed prior sigma".into());
+        }
+        let mut model = Self::from_checkpoint(&ordinary)?;
+        model.fixed_prior = Some((sigma, id.to_owned()));
+        Ok(model)
     }
 }
 
@@ -564,6 +665,78 @@ impl AnalyzerGradientBatch {
         }
     }
 
+    /// Weight the latent likelihood gradient, but return the unweighted loss.
+    /// The caller normalizes the accumulated weights by its context count.
+    pub(crate) fn accumulate_weighted_fixed_prior_encoded(
+        &mut self,
+        model: &NeuralBehaviourAnalyzer,
+        baseline: &PlayerBaseline,
+        observation: &GeneratorObservation,
+        truth: &BehaviourProfile,
+        weight: f64,
+    ) -> Result<f64, AnalyzerError> {
+        if !weight.is_finite() || !(0.0..=1.0).contains(&weight) {
+            return Err(AnalyzerError::NonFiniteGradient);
+        }
+        let dim = model.latent.dimension();
+        if model.fixed_prior().is_none() || model.parameters != self.snapshot {
+            return Err(AnalyzerError::OptimizerModelMismatch);
+        }
+        if truth.dimension() != dim {
+            return Err(AnalyzerError::InvalidShape);
+        }
+        let pass = model.decision_pass(encode_observation(observation, true)?, baseline, true)?;
+        let mut raw_gradient = vec![0.0; 2 * dim];
+        let mut nll = 0.0;
+        for i in 0..dim {
+            let std = pass.posterior.std[i];
+            let delta = pass.posterior.mean[i] - f64::from(truth.as_slice()[i]);
+            let second = (delta / std).powi(2);
+            nll += (std.ln() + 0.5 * (second + (2.0 * PI).ln())) / dim as f64;
+            raw_gradient[i] = delta / std.powi(2) / dim as f64;
+            raw_gradient[dim + i] =
+                (1.0 - second) * LOG_STD_RANGE * (1.0 - pass.raw[dim + i].tanh().powi(2))
+                    / dim as f64;
+        }
+        for v in &mut raw_gradient {
+            *v *= weight;
+        }
+        let mut state_gradient = self.state.clone();
+        let mut posterior_gradient = self.posterior.clone();
+        let input_gradient = dense_backward(
+            &model.parameters.posterior,
+            &pass.input,
+            &raw_gradient,
+            &mut posterior_gradient,
+        );
+        let hidden_gradient = input_gradient[..pass.state.len()]
+            .iter()
+            .zip(&pass.state)
+            .map(|(&g, &s)| g * (1.0 - s * s))
+            .collect::<Vec<_>>();
+        let _ = dense_backward(
+            &model.parameters.state,
+            &pass.features,
+            &hidden_gradient,
+            &mut state_gradient,
+        );
+        let count = self
+            .observations
+            .checked_add(1)
+            .ok_or(AnalyzerError::StepOverflow)?;
+        if !nll.is_finite()
+            || [&state_gradient, &posterior_gradient]
+                .iter()
+                .any(|g| g.weights.iter().chain(&g.bias).any(|x| !x.is_finite()))
+        {
+            return Err(AnalyzerError::NonFiniteGradient);
+        }
+        self.observations = count;
+        self.state = state_gradient;
+        self.posterior = posterior_gradient;
+        Ok(nll)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn accumulate_encoded(
         &mut self,
@@ -577,7 +750,7 @@ impl AnalyzerGradientBatch {
         beta_kl: f64,
     ) -> Result<f64, AnalyzerError> {
         let dim = model.latent.dimension();
-        if model.parameters != self.snapshot {
+        if model.fixed_prior().is_some() || model.parameters != self.snapshot {
             return Err(AnalyzerError::OptimizerModelMismatch);
         }
         if !beta_kl.is_finite()
@@ -866,7 +1039,7 @@ impl NoiseStream {
             Ok(Self { state: seed })
         }
     }
-    fn uniform(&mut self) -> f64 {
+    pub(crate) fn uniform(&mut self) -> f64 {
         self.state ^= self.state << 13;
         self.state ^= self.state >> 7;
         self.state ^= self.state << 17;
@@ -997,6 +1170,158 @@ mod tests {
         assert_ne!(
             posterior.sample(&[1.0, 0.0, 0.0]).unwrap(),
             posterior.mean_profile().unwrap()
+        );
+    }
+
+    #[test]
+    fn fixed_prior_is_independent_of_posterior_optimizer_and_serializes() {
+        use crate::behavioural::{ActionKind, BehaviourBlueprint, ExactAction};
+        let latent = BehaviourLatentConfig::new(2).unwrap();
+        let blueprint =
+            BehaviourBlueprint::new(latent.profile(vec![0.2, -0.3]).unwrap(), vec![1.0; 2])
+                .unwrap();
+        let baseline = PlayerBaseline::from_blueprint(&blueprint);
+        let mut model = NeuralBehaviourAnalyzer::initialize_fixed_prior(
+            latent,
+            4,
+            17,
+            blueprint.centre(),
+            0.15,
+            "a".repeat(32),
+        )
+        .unwrap();
+        let context = decision_context();
+        let observed = ObservedAction::from_exact(
+            &context,
+            ExactAction {
+                kind: ActionKind::Check,
+                amount_added_bb: 0.0,
+                highest_bet_after_bb: 0.0,
+                is_all_in: false,
+                decision_time_ms: Some(250),
+            },
+        )
+        .unwrap();
+        let (context_values, context_present) = encode_context(&context);
+        let observation = GeneratorObservation {
+            street: context.street,
+            actor_position: context.actor_position,
+            context_values,
+            context_present,
+            observed,
+        };
+        let prior = model.prior_encoded(&observation, &baseline).unwrap();
+        assert_eq!(prior.mean(), &[f64::from(0.2_f32), f64::from(-0.3_f32)]);
+        assert_eq!(prior.std(), &[0.15, 0.15]);
+        let initial = model.infer_encoded(&observation, &baseline).unwrap();
+        assert_eq!(initial.posterior().mean(), prior.mean());
+        assert!(
+            initial
+                .posterior()
+                .std()
+                .iter()
+                .all(|&s| (s - 0.15).abs() < 1e-7)
+        );
+        let truth = prior.sample(&[0.4, -0.7]).unwrap();
+        let mut reference_batch = AnalyzerGradientBatch::new(&model);
+        reference_batch
+            .accumulate_weighted_fixed_prior_encoded(&model, &baseline, &observation, &truth, 1.0)
+            .unwrap();
+        let mut weighted = AnalyzerGradientBatch::new(&model);
+        weighted
+            .accumulate_weighted_fixed_prior_encoded(&model, &baseline, &observation, &truth, 0.25)
+            .unwrap();
+        weighted
+            .accumulate_weighted_fixed_prior_encoded(&model, &baseline, &observation, &truth, 0.75)
+            .unwrap();
+        for (reference, actual) in [
+            (&reference_batch.state, &weighted.state),
+            (&reference_batch.posterior, &weighted.posterior),
+        ] {
+            for (&reference, &actual) in reference
+                .weights
+                .iter()
+                .chain(&reference.bias)
+                .zip(actual.weights.iter().chain(&actual.bias))
+            {
+                assert!((reference - actual).abs() < 1e-12);
+            }
+        }
+        assert_eq!(weighted.len(), 2);
+        let mut adam = AnalyzerAdam::new(&model, 0.001).unwrap();
+        let mut batch = AnalyzerGradientBatch::new(&model);
+        let loss = batch
+            .accumulate_weighted_fixed_prior_encoded(&model, &baseline, &observation, &truth, 1.0)
+            .unwrap();
+        let q = initial.posterior();
+        let expected = truth
+            .as_slice()
+            .iter()
+            .zip(q.mean().iter().zip(q.std()))
+            .map(|(&z, (&mu, &std))| {
+                std.ln() + 0.5 * (((f64::from(z) - mu) / std).powi(2) + (2.0 * PI).ln())
+            })
+            .sum::<f64>()
+            / 2.0;
+        assert!((loss - expected).abs() < 1e-12);
+        let loss_at = |candidate: &NeuralBehaviourAnalyzer| {
+            let pair = candidate.infer_encoded(&observation, &baseline).unwrap();
+            let q = pair.posterior();
+            truth
+                .as_slice()
+                .iter()
+                .zip(q.mean().iter().zip(q.std()))
+                .map(|(&z, (&mu, &std))| {
+                    std.ln() + 0.5 * (((f64::from(z) - mu) / std).powi(2) + (2.0 * PI).ln())
+                })
+                .sum::<f64>()
+                / 2.0
+        };
+        let layer = &model.parameters.posterior;
+        for i in 0..layer.output_width() {
+            let mut plus = model.clone();
+            let mut minus = model.clone();
+            let mut pb = layer.biases().to_vec();
+            let mut mb = pb.clone();
+            pb[i] += 0.0001;
+            mb[i] -= 0.0001;
+            let delta = f64::from(pb[i] - mb[i]);
+            let make = |bias| {
+                DenseLayer::new(
+                    layer.input_width(),
+                    layer.output_width(),
+                    layer.weights().to_vec(),
+                    bias,
+                )
+                .unwrap()
+            };
+            plus.parameters.posterior = make(pb);
+            minus.parameters.posterior = make(mb);
+            let numeric = (loss_at(&plus) - loss_at(&minus)) / delta;
+            let analytic = batch.posterior.bias[i];
+            assert!((numeric - analytic).abs() < 0.002 * (1.0 + analytic.abs()));
+        }
+        adam.apply_decision_batch(&mut model, batch).unwrap();
+        assert_ne!(
+            model
+                .infer_encoded(&observation, &baseline)
+                .unwrap()
+                .posterior(),
+            initial.posterior()
+        );
+        assert_eq!(model.prior_encoded(&observation, &baseline).unwrap(), prior);
+        assert_eq!(model.prior(&context, &baseline).unwrap(), prior);
+        assert!(NeuralBehaviourAnalyzer::from_checkpoint(&model.checkpoint_value()).is_err());
+        let restored =
+            NeuralBehaviourAnalyzer::from_fixed_prior_checkpoint(&model.checkpoint_value())
+                .unwrap();
+        assert_eq!(
+            restored.fixed_prior(),
+            Some((0.15, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+        );
+        assert_eq!(
+            restored.infer_encoded(&observation, &baseline).unwrap(),
+            model.infer_encoded(&observation, &baseline).unwrap()
         );
     }
 

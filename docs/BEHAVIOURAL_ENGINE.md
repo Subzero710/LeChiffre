@@ -164,6 +164,29 @@ cargo run --release -- --resume-behavioural model-v13.json data/parquet hand-spl
 
 La configuration de reprise est stricte. Les phases ne peuvent pas être rejouées dans le mauvais ordre. Les changements de dataset, de sujets, d'épisode Support/Query ou de manifeste sont rejetés. Le checkpoint `lechiffre.ag.checkpoint` est **incompatible et explicitement refusé**.
 
+## Mirror à couplage conservatif de l'action (V14)
+
+Le mode `--train-z0-conservative-action-mirror` utilise un checkpoint original V14 `gain_protected_v2` (zéro époque Momentary et zéro pas Adam A), la population Train de la campagne et sa chronologie vérifiée. Le Blueprint, G de référence et son Adam sont immuables. Z₁ = Z₀, historique nul. Le prior de l'expérience est `N(Z₀, sigma² I)` avec sigma explicite, indépendant de l'Analyzer. A et son Adam sont initialisés de façon déterministe.
+
+Pour un contexte, `r = G_action(C,Z₀)`, `d(z) = (G_action(C,z) - G_action(C,2Z₀-z))/2` et `m(z) = max_legal |d_a(z)|/r_a`. Le générateur expérimental emploie la loi d'action `r + exp(theta) d(z)/(1 + exp(theta) m(z))`. Le scalaire theta est entraînable, initialisé à zéro. Le masque légal reste exact, les probabilités légales strictement positives. Les lois de sizing et de timing conditionnelles à l'action sont celles de la référence G(C,Z₀). La perturbation d est impaire et de masse totale nulle ; m est paire. La loi conditionnelle au centre et la loi marginale sous tout prior symétrique autour de Z₀ sont donc la loi jointe de référence, aux erreurs numériques près.
+
+Sur chaque décision Train, le latent est tiré du prior, les actions légales sont énumérées et les réponses conditionnelles sont tirées de la loi de référence. L'objectif commun est l'espérance de la NLL du latent sous le posterior gaussien d'A, par dimension. Les gradients d'A sont pondérés par les probabilités d'action ; le gradient du gain est la dérivée de ces probabilités multipliée par les NLL correspondantes. Les deux Adam sont mis à jour à partir du même snapshot, une fois par batch de contextes. Le gain est le seul paramètre entraînable du générateur expérimental ; les directions de spécialisation proviennent de G de référence. Aucun objectif supplémentaire de reconstruction ou d'information mutuelle ne s'ajoute à la NLL latente.
+
+La Validation mesure l'information action, le gain bayésien entre deux actions indépendantes conditionnellement au même latent et contexte, la conservation de la mixture antithétique aux deux budgets, la calibration latente du posterior, sa NLL comparée au prior et à Bayes, la géométrie de son agrégat conditionnel (huit réponses indépendantes par action légale, pondérées par les probabilités de référence), la reconstruction des actions humaines et les scores marginaux de référence. La prédiction d'une seconde action est une expérience synthétique, pas une mesure de transfert temporel humain. La conservation marginale ne permet pas d'identifier les véritables états latents humains ; l'expérience ne spécialise ni le sizing ni le timing conditionnels.
+
+```bash
+docker compose run --rm -T behavioural --train-z0-conservative-action-mirror /host/original.json /host/parquet /host/manifest.json /host/chronology.json 0.15 1 0.01 512 32 /host/conservative-action-1.json
+```
+
+Le résultat `lechiffre.behavioural.conservative-action-mirror-experiment.v1` contient les empreintes de la campagne source, les rapports d'époque et de Validation, les paramètres d'A, les états Adam et le gain. C'est un artefact expérimental autonome associé au checkpoint original, distinct d'un checkpoint hiérarchique exécutable. L'artefact n'est pas chargé par le moteur courant. `--resume-z0-conservative-action-mirror` restaure A, les deux Adam, le gain logarithmique, le sigma, les learning rates, le flux aléatoire et l'historique des époques ; le checkpoint original, les empreintes des données et la chronologie doivent correspondre. Le nombre d'époques demandé est additionnel. `--diagnose-z0-conservative-action-mirror` effectue la même Validation sans mise à jour ni consommation du flux d'entraînement et publie un rapport distinct, sans état d'entraînement. Les fichiers de sortie sont publiés sans écrasement.
+
+La saturation compare la loi à gain fini à sa limite analytique `r+d/m` pour `m>0`, ou `r` lorsque la direction impaire est identiquement nulle. Les deux lois sont évaluées sur les mêmes paires antithétiques, aux deux budgets de particules. La limite peut contenir des probabilités légales nulles ; elle est exclusivement diagnostique. Le rapport contient l'information action, le gain de prédiction bayésien d'une seconde action et les distances TV de la limite, ainsi que les marges restantes par rapport au gain courant. Ce plafond concerne uniquement la famille de couplage et les directions de référence fixées, pas toutes les décompositions possibles.
+
+```bash
+docker compose run --rm -T behavioural --diagnose-z0-conservative-action-mirror /host/original.json /host/parquet /host/manifest.json /host/chronology.json /host/conservative-action-1.json 512 32 /host/conservative-action-diagnostic.json
+docker compose run --rm -T behavioural --resume-z0-conservative-action-mirror /host/original.json /host/parquet /host/manifest.json /host/chronology.json /host/conservative-action-1.json 1 512 32 /host/conservative-action-2.json
+```
+
 ## Persistance des baselines Z₁
 
 Chaque `PlayerBaselineState` possède le vecteur, l'incertitude, la précision diagonale, les compteurs de mains/décisions, la dernière main exploitée et une frontière globale **exclusive** `processed_before_hand_index`. Ces informations sont stockées à part du modèle global dans le format `lechiffre.player_baseline.v1`.
@@ -179,17 +202,6 @@ cargo run --release -- --advance-player-baseline model-v13.json data/parquet 42 
 Les profils sont liés au **model_id exact** et au `subject_id` pseudonyme. Toute discordance est bloquante. Le nouvel état est écrit atomiquement dans un fichier inédit : ni l'entrée, ni le modèle, ni les poids A/G ne sont modifiés. Une erreur de légalité ou de décodage annule l'intégralité de la mise à jour. Le dernier index déjà couvert interdit de rejouer les mêmes mains. Un autre modèle global nécessite une personnalisation distincte ; les coordonnées Z₁ ne sont pas interchangeables entre versions.
 
 Z₂ n'est pas un profil permanent. Il se calcule lors de l'observation d'une décision ou lorsqu'un prior est demandé avant celle-ci. Son archivage n'est pas nécessaire à la persistance de Z₁.
-
-## Code maintenu, code supprimé
-
-- Conservés : `GeneratorGradientBatch`, les têtes action/sizing/timing, `PlayerBaselineAdapter`, `ExactLegalityProvider`, la validation du replay exact, les adaptateurs sources et le Parquet strict.
-- Une seule implémentation d'épisodes : `training_data.rs` et ses blocs Query successifs dans Train. `sampling.rs` et `training_episode.rs` ont été supprimés avec leurs réexports : ces deux chemins n'étaient pas consommés par `HierarchicalTrainer` et ne respectaient pas directement le manifeste global.
-- Le split par composantes de sujets (`split_subjects`, `SubjectSplitConfig`, `SubjectDatasetSplit`) a été supprimé : la CLI utilise exclusivement le manifeste par mains ; `cooccurrence_components` demeure pour les statistiques exactes.
-- Les abstractions `BehaviourGenerator` et `validate_latent_dimensions` ont été supprimées : le seul trainer vérifie déjà les dimensions concrètes A/G/Z₀ dans son constructeur. `BehaviourLatentModel`, réellement utilisé par A et G, demeure.
-- `evaluate_unseen` a été supprimé : il ne prouvait qu'une différence de listes d'identifiants, pas l'isolation des groupes de cooccurrence. La CLI, les docs et les tests liés ont été nettoyés.
-- Supprimés aussi : le champ obsolète du manifeste, l'ancien score Z₂ au latent moyen et les lecteurs des formats précédents. Aucune compatibilité silencieuse n'est proposée.
-
-Le même `G(C, Z)` génère les distributions d'actions légales, tailles de mise et temps de décision. Les montants autorisés restent définis en unités de jetons exactes par le moteur NLHE.
 
 ## Contrôles d'intégration
 
