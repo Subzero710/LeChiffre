@@ -4,6 +4,18 @@
 //! bounds. The model never guesses legality or enumerates arbitrary bet sizes.
 //! Trainable reverse-mode gradients and Adam are implemented in Rust directly.
 
+// Diagnostic only: preserve the original error and its failure semantics.
+macro_rules! trace_joint_mass {
+    () => {{
+        eprintln!("[probability-mass] {}:{}", file!(), line!());
+        GeneratorError::InvalidProbabilityMass
+    }};
+    ($($arg:tt)+) => {{
+        eprintln!("[probability-mass] {}:{}: {}", file!(), line!(), format_args!($($arg)+));
+        GeneratorError::InvalidProbabilityMass
+    }};
+}
+
 mod campaign;
 mod conservative;
 pub(crate) use campaign::{
@@ -786,7 +798,7 @@ impl BehaviourPolicy {
                 break;
             }
         }
-        let kind = chosen.ok_or(GeneratorError::InvalidProbabilityMass)?;
+        let kind = chosen.ok_or_else(|| trace_joint_mass!())?;
         let actor = self
             .context
             .actor()
@@ -896,7 +908,7 @@ fn masked_softmax(
     }
     let mass: f64 = values.iter().sum();
     if !mass.is_finite() || mass <= 0.0 {
-        return Err(GeneratorError::InvalidProbabilityMass);
+        return Err(trace_joint_mass!());
     }
     for v in &mut values {
         *v /= mass;
@@ -1088,7 +1100,7 @@ impl SizingShape {
     fn new(grid: BbSizingGrid, raw: &[f64]) -> Result<Self, GeneratorError> {
         let width = sizing_width(raw)?;
         if grid.count == 0 {
-            return Err(GeneratorError::InvalidProbabilityMass);
+            return Err(trace_joint_mass!());
         }
         let mut basis = Vec::with_capacity(grid.count);
         let mut log_probs = Vec::with_capacity(grid.count);
@@ -1113,13 +1125,13 @@ impl SizingShape {
         let maximum = log_probs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let sum = log_probs.iter().map(|x| (x - maximum).exp()).sum::<f64>();
         if !sum.is_finite() || sum <= 0.0 {
-            return Err(GeneratorError::InvalidProbabilityMass);
+            return Err(trace_joint_mass!());
         }
         let log_sum = sum.ln();
         for x in &mut log_probs {
             *x = (*x - maximum) - log_sum;
             if !x.is_finite() {
-                return Err(GeneratorError::InvalidProbabilityMass);
+                return Err(trace_joint_mass!());
             }
         }
         Ok(Self {
@@ -1143,7 +1155,7 @@ impl SizingShape {
         // Normalize the floating-point sum used by the sampler itself.
         let total = self.log_probs.iter().map(|p| p.exp()).sum::<f64>();
         if !total.is_finite() || total <= 0.0 {
-            return Err(GeneratorError::InvalidProbabilityMass);
+            return Err(trace_joint_mass!());
         }
         let mut cumulative = 0.0;
         for (i, &p) in self.log_probs.iter().enumerate() {
@@ -1152,7 +1164,7 @@ impl SizingShape {
                 return Ok(i);
             }
         }
-        Err(GeneratorError::InvalidProbabilityMass)
+        Err(trace_joint_mass!())
     }
 
     // dNLL/dE_j = q_j - 1(j=observed).
@@ -1758,7 +1770,7 @@ fn backprop_features(
     let k = usize::from(action_id(action.kind));
     let probability = forward.probabilities[k];
     if !probability.is_finite() || probability <= 0.0 {
-        return Err(GeneratorError::InvalidProbabilityMass);
+        return Err(trace_joint_mass!());
     }
     let action_loss = -probability.ln();
     let mut state_gradient = vec![0.0; forward.state.len()];
@@ -2309,7 +2321,7 @@ impl NeuralBehaviourGenerator {
         let k = usize::from(action_id(observation.observed.kind));
         let p = pass.probabilities[k];
         if !p.is_finite() || p <= 0.0 {
-            return Err(GeneratorError::InvalidProbabilityMass);
+            return Err(trace_joint_mass!());
         }
         let mut delta = pass.probabilities;
         delta[k] -= 1.0;
@@ -2354,7 +2366,7 @@ impl NeuralBehaviourGenerator {
             let k = usize::from(action_id(kind));
             let p = pass.probabilities[k];
             if !p.is_finite() || p <= 0.0 {
-                return Err(GeneratorError::InvalidProbabilityMass);
+                return Err(trace_joint_mass!());
             }
             let mut delta = pass.probabilities.map(|x| -x);
             delta[k] += 1.0;
@@ -2422,7 +2434,7 @@ impl NeuralBehaviourGenerator {
         let action = &observation.observed;
         let probability = pass.probabilities[usize::from(action_id(action.kind))];
         if !probability.is_finite() || probability <= 0.0 {
-            return Err(GeneratorError::InvalidProbabilityMass);
+            return Err(trace_joint_mass!());
         }
         let action_loss = -probability.ln();
         let amount = match action.kind {
@@ -2786,7 +2798,7 @@ impl NeuralBehaviourGenerator {
         }
         add_tolerance(count, atom);
         if (cumulative + atom - 1.0).abs() > 1e-8 || !crps.is_finite() {
-            return Err(GeneratorError::InvalidProbabilityMass);
+            return Err(trace_joint_mass!());
         }
         Ok(json!({
             "street":format!("{:?}", observation.street), "action":format!("{:?}", kind),

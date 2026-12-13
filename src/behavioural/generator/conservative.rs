@@ -13,7 +13,9 @@ fn conservative_action_probabilities(
 ) -> Result<([f64; ACTION_COUNT], [f64; ACTION_COUNT]), GeneratorError> {
     let gain = log_gain.exp();
     if !gain.is_finite() || gain <= 0.0 {
-        return Err(GeneratorError::InvalidProbabilityMass);
+        return Err(trace_joint_mass!(
+            "conservative_action_probabilities base={base:?} plus={plus:?} minus={minus:?} log_gain={log_gain:e}"
+        ));
     }
     let mut d = [0.0; ACTION_COUNT];
     let mut m = 0.0_f64;
@@ -21,7 +23,9 @@ fn conservative_action_probabilities(
         d[i] = 0.5 * (plus[i] - minus[i]);
         if base[i] == 0.0 {
             if plus[i] != 0.0 || minus[i] != 0.0 {
-                return Err(GeneratorError::InvalidProbabilityMass);
+                return Err(trace_joint_mass!(
+                    "conservative_action_probabilities base={base:?} plus={plus:?} minus={minus:?} log_gain={log_gain:e}"
+                ));
             }
         } else {
             m = m.max(d[i].abs() / base[i]);
@@ -29,7 +33,9 @@ fn conservative_action_probabilities(
     }
     let denom = 1.0 + gain * m;
     if !denom.is_finite() {
-        return Err(GeneratorError::InvalidProbabilityMass);
+        return Err(trace_joint_mass!(
+            "conservative_action_probabilities base={base:?} plus={plus:?} minus={minus:?} log_gain={log_gain:e}"
+        ));
     }
     let p = std::array::from_fn(|i| base[i] + (gain / denom) * d[i]);
     let derivative = std::array::from_fn(|i| (gain / denom) * (d[i] / denom));
@@ -39,7 +45,9 @@ fn conservative_action_probabilities(
         || (p.iter().sum::<f64>() - 1.0).abs() > 1e-10
         || derivative.iter().any(|x| !x.is_finite())
     {
-        return Err(GeneratorError::InvalidProbabilityMass);
+        return Err(trace_joint_mass!(
+            "conservative_action_probabilities base={base:?} plus={plus:?} minus={minus:?} log_gain={log_gain:e}"
+        ));
     }
     Ok((p, derivative))
 }
@@ -62,7 +70,7 @@ fn conservative_action_limit(
     for i in 0..ACTION_COUNT {
         if base[i] == 0.0 {
             if plus[i] != 0.0 || minus[i] != 0.0 {
-                return Err(GeneratorError::InvalidProbabilityMass);
+                return Err(trace_joint_mass!());
             }
         } else {
             relative[i] = 0.5 * (plus[i] - minus[i]) / base[i];
@@ -77,7 +85,7 @@ fn conservative_action_limit(
     if limit.iter().any(|&p| !p.is_finite() || p < 0.0)
         || (limit.iter().sum::<f64>() - 1.0).abs() > 1e-10
     {
-        return Err(GeneratorError::InvalidProbabilityMass);
+        return Err(trace_joint_mass!());
     }
     Ok(limit)
 }
@@ -133,6 +141,33 @@ impl NeuralBehaviourGenerator {
                 sample_wager(bounds, &raw, draws.sizing, draws.all_in)?
             }
         };
+        let fraction = f64::from(amount / stack);
+        let raw = self
+            .parameters
+            .timing
+            .forward(&timing_input(&pass.state, kind, fraction));
+        let timing = TimingDistribution {
+            log1p_ms_mean: raw[0],
+            log1p_ms_std: softplus(raw[1]) + MIN_TIMING_SCALE,
+        };
+        if !timing.log1p_ms_mean.is_finite() || !timing.log1p_ms_std.is_finite() {
+            return Err(GeneratorError::NonFiniteOutput);
+        }
+        let ms = timing.sample_ms(draws.timing_1, draws.timing_2)?;
+        Self::observation_from_amount_and_time(observation, legal, kind, amount, ms)
+    }
+
+    fn observation_from_amount_and_time(
+        observation: &GeneratorObservation,
+        legal: &LegalActionSpace,
+        kind: ActionKind,
+        amount: f32,
+        ms: u32,
+    ) -> Result<GeneratorObservation, GeneratorError> {
+        let (stack, _) = observation.validated_facts(*legal)?;
+        if !legal.allowed(kind) {
+            return Err(GeneratorError::IllegalObservedAction);
+        }
         let pot = observation.context_values[0];
         let sizing = match kind {
             ActionKind::Fold => None,
@@ -155,18 +190,6 @@ impl NeuralBehaviourGenerator {
                 })
             }
         };
-        let fraction = f64::from(amount / stack);
-        let raw = self
-            .parameters
-            .timing
-            .forward(&timing_input(&pass.state, kind, fraction));
-        let timing = TimingDistribution {
-            log1p_ms_mean: raw[0],
-            log1p_ms_std: softplus(raw[1]) + MIN_TIMING_SCALE,
-        };
-        if !timing.log1p_ms_mean.is_finite() || !timing.log1p_ms_std.is_finite() {
-            return Err(GeneratorError::NonFiniteOutput);
-        }
         let aggressive = matches!(kind, ActionKind::Bet | ActionKind::Raise);
         let streak = |index: usize| -> Result<u32, GeneratorError> {
             let before = f64::from(observation.context_values[index]);
@@ -193,7 +216,7 @@ impl NeuralBehaviourGenerator {
             table_aggression_streak_after: streak(
                 ContinuousFeature::TableAggressionStreakBefore as usize,
             )?,
-            decision_time_ms: Some(timing.sample_ms(draws.timing_1, draws.timing_2)?),
+            decision_time_ms: Some(ms),
         };
         generated.validate_legality(*legal)?;
         Ok(generated)
@@ -273,7 +296,7 @@ impl NeuralBehaviourGenerator {
             .iter()
             .any(|&kind| legal.allowed(kind) && base[usize::from(action_id(kind))] <= 0.0)
         {
-            return Err(GeneratorError::InvalidProbabilityMass);
+            return Err(trace_joint_mass!());
         }
         let plus = evaluate(1.0)?;
         let minus = evaluate(-1.0)?;

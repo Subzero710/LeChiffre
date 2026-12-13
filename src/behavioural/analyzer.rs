@@ -737,6 +737,84 @@ impl AnalyzerGradientBatch {
         Ok(nll)
     }
 
+    /// Conditional expectation of the latent NLL and its gradient.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn accumulate_weighted_fixed_prior_moments_encoded(
+        &mut self,
+        model: &NeuralBehaviourAnalyzer,
+        baseline: &PlayerBaseline,
+        observation: &GeneratorObservation,
+        target_mean: &[f64],
+        target_variance: &[f64],
+        weight: f64,
+    ) -> Result<f64, AnalyzerError> {
+        if !weight.is_finite() || !(0.0..=1.0).contains(&weight) {
+            return Err(AnalyzerError::NonFiniteGradient);
+        }
+        let dim = model.latent.dimension();
+        if model.fixed_prior().is_none() || model.parameters != self.snapshot {
+            return Err(AnalyzerError::OptimizerModelMismatch);
+        }
+        if target_mean.len() != dim || target_variance.len() != dim {
+            return Err(AnalyzerError::InvalidShape);
+        }
+        if target_mean.iter().any(|v| !v.is_finite())
+            || target_variance.iter().any(|v| !v.is_finite() || *v <= 0.0)
+        {
+            return Err(AnalyzerError::NonFiniteGradient);
+        }
+        let pass = model.decision_pass(encode_observation(observation, true)?, baseline, true)?;
+        let mut raw_gradient = vec![0.0; 2 * dim];
+        let mut nll = 0.0;
+        for i in 0..dim {
+            let std = pass.posterior.std[i];
+            let delta = pass.posterior.mean[i] - target_mean[i];
+            let second = (delta / std).powi(2) + target_variance[i] / std.powi(2);
+            nll += (std.ln() + 0.5 * (second + (2.0 * PI).ln())) / dim as f64;
+            raw_gradient[i] = delta / std.powi(2) / dim as f64;
+            raw_gradient[dim + i] =
+                (1.0 - second) * LOG_STD_RANGE * (1.0 - pass.raw[dim + i].tanh().powi(2))
+                    / dim as f64;
+        }
+        for v in &mut raw_gradient {
+            *v *= weight;
+        }
+        let mut state_gradient = self.state.clone();
+        let mut posterior_gradient = self.posterior.clone();
+        let input_gradient = dense_backward(
+            &model.parameters.posterior,
+            &pass.input,
+            &raw_gradient,
+            &mut posterior_gradient,
+        );
+        let hidden_gradient = input_gradient[..pass.state.len()]
+            .iter()
+            .zip(&pass.state)
+            .map(|(&g, &s)| g * (1.0 - s * s))
+            .collect::<Vec<_>>();
+        let _ = dense_backward(
+            &model.parameters.state,
+            &pass.features,
+            &hidden_gradient,
+            &mut state_gradient,
+        );
+        let count = self
+            .observations
+            .checked_add(1)
+            .ok_or(AnalyzerError::StepOverflow)?;
+        if !nll.is_finite()
+            || [&state_gradient, &posterior_gradient]
+                .iter()
+                .any(|g| g.weights.iter().chain(&g.bias).any(|x| !x.is_finite()))
+        {
+            return Err(AnalyzerError::NonFiniteGradient);
+        }
+        self.observations = count;
+        self.state = state_gradient;
+        self.posterior = posterior_gradient;
+        Ok(nll)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn accumulate_encoded(
         &mut self,
@@ -1248,6 +1326,53 @@ mod tests {
             }
         }
         assert_eq!(weighted.len(), 2);
+        // Binary points have exactly the specified per-coordinate moments.
+        let left = latent.profile(vec![0.125, -0.5]).unwrap();
+        let right = latent.profile(vec![0.375, -0.25]).unwrap();
+        let mut points = AnalyzerGradientBatch::new(&model);
+        let l = points
+            .accumulate_weighted_fixed_prior_encoded(&model, &baseline, &observation, &left, 0.5)
+            .unwrap();
+        let r = points
+            .accumulate_weighted_fixed_prior_encoded(&model, &baseline, &observation, &right, 0.5)
+            .unwrap();
+        let mut integrated = AnalyzerGradientBatch::new(&model);
+        let exact = integrated
+            .accumulate_weighted_fixed_prior_moments_encoded(
+                &model,
+                &baseline,
+                &observation,
+                &[0.25, -0.375],
+                &[0.015625, 0.015625],
+                1.0,
+            )
+            .unwrap();
+        assert!((exact - 0.5 * (l + r)).abs() < 1e-12);
+        for (reference, actual) in [
+            (&points.state, &integrated.state),
+            (&points.posterior, &integrated.posterior),
+        ] {
+            for (&reference, &actual) in reference
+                .weights
+                .iter()
+                .chain(&reference.bias)
+                .zip(actual.weights.iter().chain(&actual.bias))
+            {
+                assert!((reference - actual).abs() < 1e-12);
+            }
+        }
+        assert!(
+            integrated
+                .accumulate_weighted_fixed_prior_moments_encoded(
+                    &model,
+                    &baseline,
+                    &observation,
+                    &[0.25, -0.375],
+                    &[0.0, 0.015625],
+                    1.0
+                )
+                .is_err()
+        );
         let mut adam = AnalyzerAdam::new(&model, 0.001).unwrap();
         let mut batch = AnalyzerGradientBatch::new(&model);
         let loss = batch

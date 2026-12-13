@@ -1,5 +1,7 @@
 //! Validation of the conservative action experiment.
 use super::*;
+pub(super) mod representation;
+use representation::RepresentationOracle;
 
 const QUANTILES: [f64; 3] = [0.6744897501960817, 1.2815515655446004, 1.959963984540054];
 
@@ -690,6 +692,392 @@ impl HierarchicalTrainer {
             "half": half.report(contexts, samples / 2)?,
             "full": full.report(contexts, samples)?,
         }))
+    }
+}
+
+// Cross entropy in the joint cell measure. Within-cell timing cancels from
+// the predictive gain, so the exact expected replicate score needs no second draw.
+fn cell_cross_entropy(p: &[f64], q: &[f64]) -> Result<f64, HierarchicalTrainingError> {
+    if p.len() != q.len()
+        || p.is_empty()
+        || q.iter().any(|x| !x.is_finite() || *x < 0.0)
+        || (q.iter().sum::<f64>() - 1.0).abs() > 1e-9
+    {
+        return Err(HierarchicalTrainingError::NonFiniteUpdate);
+    }
+    let mut result = 0.0;
+    for (&p, &q) in p.iter().zip(q) {
+        if p > 0.0 {
+            if q <= 0.0 {
+                return Err(HierarchicalTrainingError::NonFiniteUpdate);
+            }
+            result -= p * q.ln();
+        }
+    }
+    Ok(result)
+}
+
+fn projected_report(scores: &Scores) -> Result<Value, HierarchicalTrainingError> {
+    let mut report = scores.report()?;
+    let timing = report
+        .as_object_mut()
+        .ok_or(HierarchicalTrainingError::InvalidConfiguration)?
+        .remove("timing_nll_log1p_ms")
+        .ok_or(HierarchicalTrainingError::InvalidConfiguration)?;
+    report["timing_nll_rounded_ms_mass"] = timing;
+    Ok(report)
+}
+
+impl HierarchicalTrainer {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn evaluate_joint_mirror<P: ExactLegalityProvider>(
+        &self,
+        dataset: &BehaviourParquetDataset,
+        partitions: &DatasetPartitions,
+        baseline: &PlayerBaseline,
+        prior: &BehaviourPosterior,
+        parent: &NeuralBehaviourAnalyzer,
+        analyzer: &NeuralBehaviourAnalyzer,
+        action_theta: f64,
+        joint_theta: f64,
+        samples: usize,
+        stride: usize,
+        representation_oracle: bool,
+        provider: &mut P,
+    ) -> Result<Value, HierarchicalTrainingError> {
+        selected_subjects(dataset, &self.last_subjects)?;
+        let z0 = baseline.profile();
+        let dim = z0.dimension();
+        let sigma = prior.std()[0];
+        let mut simulation = NoiseStream::new(VALID_SEED)?;
+        let mut integration = NoiseStream::new(PARTICLE_SEED)?;
+        let mut posterior_noise = NoiseStream::new(POSTERIOR_SEED)?;
+        let mut aggregate_noise = NoiseStream::new(AGGREGATE_SEED)?;
+        let mut half = JointCapacity::default();
+        let mut full = JointCapacity::default();
+        let mut aggregate = AggregateGeometry::default();
+        let mut prior_calibration = LatentCalibration::new(dim);
+        let mut posterior_calibration = LatentCalibration::new(dim);
+        let mut reference_scores = Scores::default();
+        let mut canonical_scores = Scores::default();
+        let mut parent_scores = Scores::default();
+        let mut reconstruction = Scores::default();
+        let mut correct = 0usize;
+        let mut repeat_prior = 0.0;
+        let mut repeat_posterior = 0.0;
+        let mut repeat_bayes = 0.0;
+        let mut repeat_bayes_half = 0.0;
+        let mut representation = if representation_oracle {
+            Some(RepresentationOracle::new()?)
+        } else {
+            None
+        };
+        let mut repeat_posterior_half = 0.0;
+        let mut repeat_known = 0.0;
+        let mut bayes_latent = 0.0;
+        let mut kl = 0.0;
+        let mut scanned = 0usize;
+        let mut count = 0usize;
+        for &id in &self.last_subjects {
+            let memberships = dataset
+                .subjects
+                .get(&id)
+                .ok_or(HierarchicalTrainingError::UnknownSubject(id))?;
+            let mut subject_scanned = 0usize;
+            for membership in memberships {
+                let hand = &dataset.hands[membership.hand_slot];
+                if !partitions.contains_evaluation(EvaluationPartition::Validation, hand.hand_index)
+                {
+                    continue;
+                }
+                let observed = hand.materialize(membership.subject_position);
+                for row in subject_decisions(&observed) {
+                    let selected = subject_scanned.is_multiple_of(stride);
+                    subject_scanned += 1;
+                    scanned += 1;
+                    if !selected {
+                        continue;
+                    }
+                    let real = decode_decision(&observed, row)?;
+                    let legal = lookup(provider, id, &observed, row)?;
+                    let (canonical, base) = self
+                        .generator
+                        .score_observation_with_probabilities_encoded(z0, &real, &legal)?;
+                    canonical_scores.add(canonical, is_wager(&real));
+                    let actual = usize::from(action_id(real.observed.kind));
+                    correct += usize::from(predicted_action(&base) == actual);
+                    let inferred = analyzer.infer_encoded(&real, baseline)?;
+                    let offset = inferred
+                        .posterior()
+                        .mean()
+                        .iter()
+                        .zip(z0.as_slice())
+                        .map(|(&mu, &z)| mu - f64::from(z))
+                        .collect::<Vec<_>>();
+                    let kernel = self.generator.conservative_joint_kernel(
+                        z0,
+                        &offset,
+                        &real,
+                        &legal,
+                        action_theta,
+                        joint_theta,
+                    )?;
+                    let (reference, score) = kernel.score(&real, &legal)?;
+                    reference_scores.add(reference, is_wager(&real));
+                    reconstruction.add(score, is_wager(&real));
+                    let parent_inferred = parent.infer_encoded(&real, baseline)?;
+                    let parent_offset = parent_inferred
+                        .posterior()
+                        .mean()
+                        .iter()
+                        .zip(z0.as_slice())
+                        .map(|(&mu, &z)| mu - f64::from(z))
+                        .collect::<Vec<_>>();
+                    let parent_action = self
+                        .generator
+                        .conservative_action_kernel(
+                            z0,
+                            &parent_offset,
+                            &real,
+                            &legal,
+                            action_theta,
+                        )?
+                        .0;
+                    let action_loss = -parent_action[actual].ln();
+                    parent_scores.add(
+                        ScoringLoss {
+                            action: action_loss,
+                            total: action_loss + reference.sizing + reference.timing,
+                            ..reference
+                        },
+                        is_wager(&real),
+                    );
+                    let (reference_cells, _, _) = kernel.cell_distributions();
+                    let cells = reference_cells.len();
+                    let mut particles = Vec::with_capacity(samples);
+                    let mut positive_offsets = Vec::with_capacity(samples / 2);
+
+                    for i in 0..samples / 2 {
+                        let offset = offsets(&integration.sample(dim), sigma);
+                        let k = self.generator.conservative_joint_kernel(
+                            z0,
+                            &offset,
+                            &real,
+                            &legal,
+                            action_theta,
+                            joint_theta,
+                        )?;
+                        let stats = k.statistics()?;
+                        full.add(stats);
+                        if i < samples / 4 {
+                            half.add(stats);
+                        }
+                        let (r, p, m) = k.cell_distributions();
+                        if r != reference_cells {
+                            return Err(HierarchicalTrainingError::NonFiniteUpdate);
+                        }
+                        particles.push(p);
+                        particles.push(m);
+
+                        positive_offsets.push(offset);
+                    }
+                    let eps = simulation.sample(dim);
+                    let truth = prior.sample(&eps)?;
+                    let truth_kernel = self.generator.conservative_joint_kernel(
+                        z0,
+                        &offsets(&eps, sigma),
+                        &real,
+                        &legal,
+                        action_theta,
+                        joint_theta,
+                    )?;
+                    let draw = simulation.uniform();
+                    let mut cumulative = 0.0;
+                    let first = truth_kernel
+                        .action_probabilities()
+                        .iter()
+                        .enumerate()
+                        .find(|&(_, &p)| {
+                            cumulative += p;
+                            draw < cumulative
+                        })
+                        .ok_or(HierarchicalTrainingError::NonFiniteUpdate)?
+                        .0;
+                    let (y, _) = truth_kernel.sample_conditioned(
+                        &real,
+                        &legal,
+                        ACTIONS[first],
+                        simulation.uniform(),
+                        simulation.uniform(),
+                    )?;
+                    let first_cell = truth_kernel.cell_index(&y, &legal)?;
+                    let (_, p_truth, _) = truth_kernel.cell_distributions();
+                    let q_pair = analyzer.infer_encoded(&y, baseline)?;
+                    if q_pair.prior() != prior {
+                        return Err(HierarchicalTrainingError::InvalidPhaseOrHistory);
+                    }
+                    let q = q_pair.posterior();
+                    prior_calibration.add(&truth, prior, first)?;
+                    posterior_calibration.add(&truth, q, first)?;
+                    kl += q.kl_to(prior)?;
+                    let (r_score, z_score) = truth_kernel.score(&y, &legal)?;
+                    let log_ratio = (p_truth[first_cell] / reference_cells[first_cell]).ln();
+                    if ((r_score.total - z_score.total) - log_ratio).abs() > 1e-8 {
+                        return Err(HierarchicalTrainingError::NonFiniteUpdate);
+                    }
+                    bayes_latent += latent_nll(prior, &truth) - log_ratio / dim as f64;
+                    if let Some(oracle) = representation.as_mut() {
+                        oracle.add(&self.generator,z0,&real,&legal,action_theta,joint_theta,sigma,&reference_cells,
+                            &positive_offsets,first_cell,&truth,&p_truth,q).map_err(|error| {
+                                eprintln!("[representation-oracle] failed validation context={count} subject={id} hand_index={} first_cell={first_cell} particles={samples} error={error:?}", hand.hand_index);
+                                error
+                            })?;
+                    }
+                    let mut bayes = vec![0.0; cells];
+                    let mut bayes_half = vec![0.0; cells];
+                    for (i, p) in particles.iter().enumerate() {
+                        let weight = p[first_cell] / (samples as f64 * reference_cells[first_cell]);
+                        for (dst, &v) in bayes.iter_mut().zip(p) {
+                            *dst += weight * v;
+                        }
+                        if i < samples / 2 {
+                            for (dst, &v) in bayes_half.iter_mut().zip(p) {
+                                *dst += 2.0 * weight * v;
+                            }
+                        }
+                    }
+                    let mut prediction = vec![0.0; cells];
+                    let mut prediction_half = vec![0.0; cells];
+                    for i in 0..samples {
+                        let e = posterior_noise.sample(dim);
+                        let offset = q
+                            .mean()
+                            .iter()
+                            .zip(q.std())
+                            .zip(z0.as_slice())
+                            .zip(e)
+                            .map(|(((&mu, &std), &z), e)| mu - f64::from(z) + std * e)
+                            .collect::<Vec<_>>();
+                        let k = self.generator.conservative_joint_kernel(
+                            z0,
+                            &offset,
+                            &real,
+                            &legal,
+                            action_theta,
+                            joint_theta,
+                        )?;
+                        let (_, p, _) = k.cell_distributions();
+                        if i < samples / 2 {
+                            for (dst, &v) in prediction_half.iter_mut().zip(&p) {
+                                *dst += 2.0 * v / samples as f64;
+                            }
+                        }
+                        for (dst, v) in prediction.iter_mut().zip(p) {
+                            *dst += v / samples as f64;
+                        }
+                    }
+                    repeat_prior += cell_cross_entropy(&p_truth, &reference_cells)?;
+                    repeat_posterior += cell_cross_entropy(&p_truth, &prediction)?;
+                    repeat_bayes += cell_cross_entropy(&p_truth, &bayes)?;
+                    repeat_bayes_half += cell_cross_entropy(&p_truth, &bayes_half)?;
+                    repeat_posterior_half += cell_cross_entropy(&p_truth, &prediction_half)?;
+                    repeat_known += cell_cross_entropy(&p_truth, &p_truth)?;
+                    let mut mean = vec![0.0; dim];
+                    let mut second = vec![0.0; dim * dim];
+                    for (i, &kind) in ACTIONS.iter().enumerate() {
+                        if base[i] == 0.0 {
+                            continue;
+                        }
+                        let weight = base[i] / AGGREGATE_DRAWS_PER_ACTION as f64;
+                        for _ in 0..AGGREGATE_DRAWS_PER_ACTION {
+                            let y = self.generator.sample_conditioned_action_encoded(
+                                z0,
+                                &real,
+                                &legal,
+                                draws(&mut aggregate_noise),
+                                kind,
+                            )?;
+                            let inferred = analyzer.infer_encoded(&y, baseline)?;
+                            let q = inferred.posterior();
+                            let delta = q
+                                .mean()
+                                .iter()
+                                .zip(z0.as_slice())
+                                .map(|(&mu, &z)| mu - f64::from(z))
+                                .collect::<Vec<_>>();
+                            for (i, (&d, &std)) in delta.iter().zip(q.std()).enumerate() {
+                                mean[i] += weight * d;
+                                for (j, &other) in delta.iter().enumerate() {
+                                    second[i * dim + j] +=
+                                        weight * (d * other + if i == j { std * std } else { 0.0 });
+                                }
+                            }
+                        }
+                    }
+                    aggregate.add(&mean, &second, sigma)?;
+                    count += 1;
+                }
+            }
+        }
+        if count == 0
+            || ![
+                repeat_prior,
+                repeat_posterior,
+                repeat_bayes,
+                repeat_posterior_half,
+                repeat_bayes_half,
+                repeat_known,
+                bayes_latent,
+                kl,
+            ]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return Err(HierarchicalTrainingError::NonFiniteUpdate);
+        }
+        let n = count as f64;
+        let mut canonical = canonical_scores.report()?;
+        canonical["action_accuracy"] = json!(correct as f64 / n);
+        let mut projected = projected_report(&reference_scores)?;
+        projected["action_accuracy"] = json!(correct as f64 / n);
+        let mut result = json!({"partition":"validation", "decisions":count,"scanned_validation_decisions":scanned,"stride":stride,
+            "action_gain": action_theta.exp(), "joint_gain":joint_theta.exp(), "half":half.report(count,samples/2)?, "full":full.report(count,samples)?,
+            "human_z0_canonical":canonical, "human_reference_projected":projected, "human_prior_marginal_projected":projected,
+            "human_prior_marginal_derivation":"analytic_antithetic_conservation_of_executable_law",
+            "human_score_measure":"executable_BB_representative_and_rounded_integer_ms_mass",
+            "human_parent_posterior_mean_reconstruction_projected":projected_report(&parent_scores)?,
+            "human_posterior_mean_reconstruction_projected":projected_report(&reconstruction)?,
+            "latent_calibration":{"prior":prior_calibration.report()?,"posterior":posterior_calibration.report()?},
+            "mean_conditional_kl_nats":kl/n, "posterior_aggregate_geometry":aggregate.report()?,
+            "prior_repeat_expected_cell_nll":repeat_prior/n,"posterior_repeat_expected_cell_nll":repeat_posterior/n,
+            "bayes_repeat_expected_cell_nll":repeat_bayes/n,"known_latent_repeat_expected_cell_nll":repeat_known/n,
+            "half_posterior_repeat_expected_cell_nll":repeat_posterior_half/n,"half_bayes_repeat_expected_cell_nll":repeat_bayes_half/n,
+            "half_student_repeat_joint_gain_nats":(repeat_prior-repeat_posterior_half)/n,"half_bayes_repeat_joint_gain_nats":(repeat_prior-repeat_bayes_half)/n,
+            "student_repeat_joint_gain_nats":(repeat_prior-repeat_posterior)/n,"bayes_repeat_joint_gain_nats":(repeat_prior-repeat_bayes)/n,
+            "bayes_latent_nll_per_dimension":bayes_latent/n,"particle_seed":PARTICLE_SEED,"simulation_seed":VALID_SEED,"posterior_seed":POSTERIOR_SEED});
+        if let Some(oracle) = representation {
+            let full_info = full.sum[2] / full.pairs as f64;
+            let half_info = half.sum[2] / half.pairs as f64;
+            let prior_latent = prior_calibration.pooled.nll / prior_calibration.pooled.count as f64;
+            let student_latent =
+                posterior_calibration.pooled.nll / posterior_calibration.pooled.count as f64;
+            result["representation_oracle"] = oracle.report(
+                samples,
+                dim,
+                sigma,
+                full_info,
+                half_info,
+                repeat_prior / n,
+                prior_latent,
+                bayes_latent / n,
+                student_latent,
+                repeat_bayes / n,
+                repeat_bayes_half / n,
+                repeat_posterior / n,
+                repeat_posterior_half / n,
+            )?;
+        }
+        Ok(result)
     }
 }
 

@@ -978,6 +978,141 @@ fn diagnose_z0_conservative_joint_capacity_cli(args: &[String]) -> Result<(), St
     Ok(())
 }
 
+fn train_z0_conservative_joint_mirror_cli(args: &[String]) -> Result<(), String> {
+    use lechiffre::datasets::behaviour_parquet_loader::{
+        HierarchicalTrainer, VerifiedHandChronology,
+    };
+    let diagnostic = args[1] == "--diagnose-z0-conservative-joint-mirror";
+    let train = args[1] == "--train-z0-conservative-joint-mirror";
+    let moments = args[1] == "--resume-z0-conservative-joint-moments";
+    let freeze_gain = args[1] == "--resume-z0-conservative-joint-analyzer" || moments;
+    let resume = args[1] == "--resume-z0-conservative-joint-mirror" || freeze_gain;
+    if !((train && args.len() == 13)
+        || (resume && args.len() == if moments { 13 } else { 12 })
+        || (diagnostic && args.len() == 11))
+    {
+        return Err(concat!("usage:\n",
+            "--train-z0-conservative-joint-mirror <original> <parquet> <manifest> <chronology> <action-parent> <joint-gain> <joint-rate> <epochs> <particles> <stride> <new-experiment>\n",
+            "--resume-z0-conservative-joint-mirror <original> <parquet> <manifest> <chronology> <action-parent> <joint-experiment> <additional-epochs> <particles> <stride> <new-experiment>\n",
+            "--resume-z0-conservative-joint-analyzer <original> <parquet> <manifest> <chronology> <action-parent> <joint-or-analyzer-experiment> <additional-epochs> <particles> <stride> <new-experiment>\n",
+            "--resume-z0-conservative-joint-moments <original> <parquet> <manifest> <chronology> <action-parent> <joint-or-moments-experiment> <additional-epochs> <train-particles> <validation-particles> <stride> <new-experiment>\n",
+            "--diagnose-z0-conservative-joint-mirror <original> <parquet> <manifest> <chronology> <action-parent> <joint-experiment> <particles> <stride> <new-report>").into());
+    }
+    let read = |path: &str| -> Result<serde_json::Value, String> {
+        serde_json::from_reader(std::fs::File::open(path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())
+    };
+    let parent = read(&args[6])?;
+    let (previous, gain, rate, epochs, index) = if train {
+        (
+            None,
+            args[7].parse::<f64>().map_err(|_| "invalid joint gain")?,
+            args[8].parse::<f64>().map_err(|_| "invalid joint rate")?,
+            args[9]
+                .parse::<usize>()
+                .map_err(|_| "invalid epoch count")?,
+            10,
+        )
+    } else {
+        let previous = read(&args[7])?;
+        let gain = previous["initial_joint_gain"]
+            .as_f64()
+            .ok_or("missing initial joint gain")?;
+        let rate = previous["joint_learning_rate"]
+            .as_f64()
+            .ok_or("missing joint rate")?;
+        let (epochs, index) = if diagnostic {
+            (0, 8)
+        } else {
+            (
+                args[8]
+                    .parse::<usize>()
+                    .map_err(|_| "invalid epoch count")?,
+                9,
+            )
+        };
+        (Some(previous), gain, rate, epochs, index)
+    };
+    if !diagnostic && epochs == 0 {
+        return Err("epoch count must be positive".into());
+    }
+    let moment_particles = if moments {
+        Some(
+            args[index]
+                .parse::<usize>()
+                .map_err(|_| "invalid Train particle count")?,
+        )
+    } else {
+        None
+    };
+    let index = index + usize::from(moments);
+    let samples = args[index]
+        .parse::<usize>()
+        .map_err(|_| "invalid particle count")?;
+    let stride = args[index + 1]
+        .parse::<usize>()
+        .map_err(|_| "invalid Validation stride")?;
+    let output = std::path::Path::new(&args[index + 2]);
+    if output.exists() {
+        return Err(format!("output already exists: {}", output.display()));
+    }
+    let model = HierarchicalTrainer::load_checkpoint(&args[2]).map_err(|e| e.to_string())?;
+    let dataset = BehaviourParquetDataset::open(&args[3]).map_err(|e| e.to_string())?;
+    let partitions = load_verified_partitions(&dataset, &args[4])?;
+    let chronology =
+        VerifiedHandChronology::read(&args[5], &dataset, &partitions).map_err(|e| e.to_string())?;
+    let mut result = if let Some(n) = moment_particles {
+        model.train_z0_conservative_joint_moments(
+            &dataset,
+            &partitions,
+            &chronology,
+            &parent,
+            previous.as_ref().ok_or("missing joint checkpoint")?,
+            gain,
+            rate,
+            epochs,
+            n,
+            samples,
+            stride,
+            &mut replay_provider(&dataset),
+        )
+    } else {
+        model.train_z0_conservative_joint_mirror(
+            &dataset,
+            &partitions,
+            &chronology,
+            &parent,
+            previous.as_ref(),
+            gain,
+            rate,
+            epochs,
+            samples,
+            stride,
+            freeze_gain,
+            &mut replay_provider(&dataset),
+        )
+    }
+    .map_err(|e| e.to_string())?;
+    if diagnostic {
+        result["format"] =
+            serde_json::json!("lechiffre.behavioural.conservative-joint-mirror-diagnostic.v1");
+        result
+            .as_object_mut()
+            .ok_or("invalid diagnostic object")?
+            .remove("state");
+    }
+    commit_new_json(output, &result)?;
+    if !diagnostic {
+        println!("{}", result["train_epochs"]);
+        if freeze_gain {
+            println!("{}", result["analyzer_epochs"]);
+        }
+    }
+    println!("{}", result["validation"]);
+    println!("output={}", output.display());
+    Ok(())
+}
+
 fn train_adaptive_blueprint_cli(args: &[String]) -> Result<(), String> {
     use lechiffre::behavioural::BaselineAdaptationConfig;
     use lechiffre::datasets::behaviour_parquet_loader::{
@@ -1812,6 +1947,13 @@ async fn main() {
             | "--diagnose-z0-conservative-action-mirror" => {
                 Some(train_z0_conservative_action_mirror_cli(&args))
             }
+            "--train-z0-conservative-joint-mirror"
+            | "--resume-z0-conservative-joint-mirror"
+            | "--resume-z0-conservative-joint-analyzer"
+            | "--resume-z0-conservative-joint-moments"
+            | "--diagnose-z0-conservative-joint-mirror" => {
+                Some(train_z0_conservative_joint_mirror_cli(&args))
+            }
             "--diagnose-z0-conservative-joint-capacity" => {
                 Some(diagnose_z0_conservative_joint_capacity_cli(&args))
             }
@@ -1951,6 +2093,20 @@ async fn main() {
 #[cfg(test)]
 mod hierarchical_cli_tests {
     use super::*;
+
+    #[test]
+    fn joint_mirror_requires_explicit_arguments() {
+        for mode in [
+            "--train-z0-conservative-joint-mirror",
+            "--resume-z0-conservative-joint-mirror",
+            "--resume-z0-conservative-joint-analyzer",
+            "--resume-z0-conservative-joint-moments",
+            "--diagnose-z0-conservative-joint-mirror",
+        ] {
+            let args = ["lechiffre", mode].map(str::to_owned);
+            assert!(train_z0_conservative_joint_mirror_cli(&args).is_err());
+        }
+    }
 
     #[test]
     fn personalization_diagnostic_requires_explicit_arguments() {

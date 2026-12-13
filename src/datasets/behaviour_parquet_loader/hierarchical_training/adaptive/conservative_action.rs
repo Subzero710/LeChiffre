@@ -1,6 +1,16 @@
 //! Conservative action training and exact experiment-state persistence.
 use super::*;
+mod joint;
+mod moments;
 mod validation;
+use joint::JointRequest;
+
+#[derive(Clone, Copy)]
+enum ConservativeRun<'a> {
+    Action,
+    Capacity,
+    Joint(JointRequest<'a>),
+}
 use crate::behavioural::GeneratorDraws;
 use crate::behavioural::{ActionKind, BehaviourPosterior};
 
@@ -122,8 +132,17 @@ impl HierarchicalTrainer {
         provider: &mut P,
     ) -> Result<Value, HierarchicalTrainingError> {
         self.run_conservative_action_mirror(
-            dataset, partitions, chronology, sigma, previous, epochs, gain_rate, samples, stride,
-            false, provider,
+            dataset,
+            partitions,
+            chronology,
+            sigma,
+            previous,
+            epochs,
+            gain_rate,
+            samples,
+            stride,
+            ConservativeRun::Action,
+            provider,
         )
     }
 
@@ -151,7 +170,94 @@ impl HierarchicalTrainer {
             gain_rate,
             samples,
             stride,
-            true,
+            ConservativeRun::Capacity,
+            provider,
+        )
+    }
+
+    /// The action checkpoint is an immutable parent. Joint continuation has
+    /// its own explicit gain, optimizer and history, bound to that parent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn train_z0_conservative_joint_mirror<P: ExactLegalityProvider>(
+        &self,
+        dataset: &BehaviourParquetDataset,
+        partitions: &DatasetPartitions,
+        chronology: &VerifiedHandChronology,
+        action_parent: &Value,
+        previous: Option<&Value>,
+        initial_joint_gain: f64,
+        joint_rate: f64,
+        epochs: usize,
+        samples: usize,
+        stride: usize,
+        freeze_gain: bool,
+        provider: &mut P,
+    ) -> Result<Value, HierarchicalTrainingError> {
+        let sigma = number(&action_parent["sigma"])
+            .map_err(HierarchicalTrainingError::InvalidCheckpoint)?;
+        let rate = number(&action_parent["state"]["gain_learning_rate"])
+            .map_err(HierarchicalTrainingError::InvalidCheckpoint)?;
+        self.run_conservative_action_mirror(
+            dataset,
+            partitions,
+            chronology,
+            sigma,
+            Some(action_parent),
+            0,
+            rate,
+            samples,
+            stride,
+            ConservativeRun::Joint(JointRequest {
+                previous,
+                initial_gain: initial_joint_gain,
+                rate: joint_rate,
+                epochs,
+                freeze_gain,
+                moment_particles: None,
+            }),
+            provider,
+        )
+    }
+
+    /// Fixed joint law, conditional latent NLL integrated over Bayes moments.
+    #[allow(clippy::too_many_arguments)]
+    pub fn train_z0_conservative_joint_moments<P: ExactLegalityProvider>(
+        &self,
+        dataset: &BehaviourParquetDataset,
+        partitions: &DatasetPartitions,
+        chronology: &VerifiedHandChronology,
+        action_parent: &Value,
+        previous: &Value,
+        initial_joint_gain: f64,
+        joint_rate: f64,
+        epochs: usize,
+        moment_particles: usize,
+        samples: usize,
+        stride: usize,
+        provider: &mut P,
+    ) -> Result<Value, HierarchicalTrainingError> {
+        let sigma = number(&action_parent["sigma"])
+            .map_err(HierarchicalTrainingError::InvalidCheckpoint)?;
+        let rate = number(&action_parent["state"]["gain_learning_rate"])
+            .map_err(HierarchicalTrainingError::InvalidCheckpoint)?;
+        self.run_conservative_action_mirror(
+            dataset,
+            partitions,
+            chronology,
+            sigma,
+            Some(action_parent),
+            0,
+            rate,
+            samples,
+            stride,
+            ConservativeRun::Joint(JointRequest {
+                previous: Some(previous),
+                initial_gain: initial_joint_gain,
+                rate: joint_rate,
+                epochs,
+                freeze_gain: true,
+                moment_particles: Some(moment_particles),
+            }),
             provider,
         )
     }
@@ -168,7 +274,7 @@ impl HierarchicalTrainer {
         gain_rate: f64,
         samples: usize,
         stride: usize,
-        joint_capacity: bool,
+        mode: ConservativeRun<'_>,
         provider: &mut P,
     ) -> Result<Value, HierarchicalTrainingError> {
         self.check_evaluation_dataset(dataset, partitions)?;
@@ -385,6 +491,13 @@ impl HierarchicalTrainer {
                 return Err(invalid());
             }
         }
+        if let ConservativeRun::Joint(request) = mode {
+            let parent = previous.ok_or(HierarchicalTrainingError::InvalidConfiguration)?;
+            return self.run_joint_mirror(
+                dataset, partitions, &baseline, &prior, &train, metadata, parent, analyzer, adam,
+                gain, noise, request, samples, stride, provider,
+            );
+        }
         let end_epoch = completed
             .checked_add(epochs)
             .ok_or(HierarchicalTrainingError::CountOverflow)?;
@@ -460,7 +573,7 @@ impl HierarchicalTrainer {
                 "train_action_information_nats": train_information / n,
             }));
         }
-        let validation = if joint_capacity {
+        let validation = if matches!(mode, ConservativeRun::Capacity) {
             self.evaluate_conservative_joint_capacity(
                 dataset, partitions, &baseline, gain.theta, sigma, samples, stride, provider,
             )?
