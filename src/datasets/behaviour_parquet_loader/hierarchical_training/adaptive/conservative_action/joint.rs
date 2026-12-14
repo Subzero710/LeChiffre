@@ -9,6 +9,7 @@ pub(super) struct JointRequest<'a> {
     pub(super) epochs: usize,
     pub(super) freeze_gain: bool,
     pub(super) moment_particles: Option<usize>,
+    pub(super) sobol_reference_particles: Option<usize>,
 }
 
 const JOINT_FORMAT: &str = "lechiffre.behavioural.conservative-joint-mirror-experiment.v1";
@@ -344,6 +345,44 @@ impl HierarchicalTrainer {
             if (reported_gain - gain.theta.exp()).abs() > 1e-12 * gain.theta.exp() {
                 return Err(invalid("joint gain history mismatch"));
             }
+        }
+        if let Some(reference_particles) = request.sobol_reference_particles {
+            if request.epochs != 0
+                || request.freeze_gain
+                || request.moment_particles.is_some()
+                || !moment_parent
+            {
+                return Err(HierarchicalTrainingError::InvalidConfiguration);
+            }
+            let report = moments::diagnose_sobol(
+                &self.generator,
+                z0,
+                train,
+                action_gain.theta,
+                gain.theta,
+                sigma,
+                reference_particles,
+                stride,
+            )?;
+            if self.frozen_state_id()? != frozen_id
+                || self.model_id()? != source_id
+                || analyzer.fixed_prior() != Some((sigma, prior_contract))
+            {
+                return Err(HierarchicalTrainingError::InvalidPhaseOrHistory);
+            }
+            metadata["format"] =
+                json!("lechiffre.behavioural.conservative-joint-sobol-diagnostic.v1");
+            metadata["input_checkpoint_fingerprint"] =
+                json!(checkpoint_fingerprint(&serde_json::to_vec(
+                    request
+                        .previous
+                        .ok_or(HierarchicalTrainingError::InvalidConfiguration)?
+                )?));
+            metadata["joint_gain_log"] = json!(gain.theta);
+            metadata["analyzer_optimizer_steps"] = json!(adam.steps());
+            metadata["joint_optimizer_steps"] = json!(gain.steps);
+            metadata["sobol_diagnostic"] = report;
+            return Ok(metadata);
         }
         let start = if request.freeze_gain {
             analyzer_reports.len()

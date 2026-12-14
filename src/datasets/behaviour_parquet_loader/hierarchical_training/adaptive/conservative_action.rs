@@ -214,6 +214,7 @@ impl HierarchicalTrainer {
                 epochs,
                 freeze_gain,
                 moment_particles: None,
+                sobol_reference_particles: None,
             }),
             provider,
         )
@@ -257,6 +258,49 @@ impl HierarchicalTrainer {
                 epochs,
                 freeze_gain: true,
                 moment_particles: Some(moment_particles),
+                sobol_reference_particles: None,
+            }),
+            provider,
+        )
+    }
+
+    /// Train-only comparison of Gaussian and digitally shifted Sobol cubatures.
+    #[allow(clippy::too_many_arguments)]
+    pub fn diagnose_z0_conservative_joint_sobol<P: ExactLegalityProvider>(
+        &self,
+        dataset: &BehaviourParquetDataset,
+        partitions: &DatasetPartitions,
+        chronology: &VerifiedHandChronology,
+        action_parent: &Value,
+        previous: &Value,
+        initial_joint_gain: f64,
+        joint_rate: f64,
+        reference_particles: usize,
+        stride: usize,
+        provider: &mut P,
+    ) -> Result<Value, HierarchicalTrainingError> {
+        let sigma = number(&action_parent["sigma"])
+            .map_err(HierarchicalTrainingError::InvalidCheckpoint)?;
+        let rate = number(&action_parent["state"]["gain_learning_rate"])
+            .map_err(HierarchicalTrainingError::InvalidCheckpoint)?;
+        self.run_conservative_action_mirror(
+            dataset,
+            partitions,
+            chronology,
+            sigma,
+            Some(action_parent),
+            0,
+            rate,
+            256,
+            stride,
+            ConservativeRun::Joint(JointRequest {
+                previous: Some(previous),
+                initial_gain: initial_joint_gain,
+                rate: joint_rate,
+                epochs: 0,
+                freeze_gain: false,
+                moment_particles: None,
+                sobol_reference_particles: Some(reference_particles),
             }),
             provider,
         )

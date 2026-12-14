@@ -978,6 +978,60 @@ fn diagnose_z0_conservative_joint_capacity_cli(args: &[String]) -> Result<(), St
     Ok(())
 }
 
+fn diagnose_z0_conservative_joint_sobol_cli(args: &[String]) -> Result<(), String> {
+    use lechiffre::datasets::behaviour_parquet_loader::{
+        HierarchicalTrainer, VerifiedHandChronology,
+    };
+    if args.len() != 11 {
+        return Err("usage: --diagnose-z0-conservative-joint-sobol <original> <parquet> <manifest> <chronology> <action-parent> <moments-experiment> <reference-particles> <train-stride> <new-report>".into());
+    }
+    let read = |path: &str| -> Result<serde_json::Value, String> {
+        serde_json::from_reader(std::fs::File::open(path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())
+    };
+    let parent = read(&args[6])?;
+    let previous = read(&args[7])?;
+    let gain = previous["initial_joint_gain"]
+        .as_f64()
+        .ok_or("missing initial joint gain")?;
+    let rate = previous["joint_learning_rate"]
+        .as_f64()
+        .ok_or("missing joint rate")?;
+    let reference = args[8]
+        .parse::<usize>()
+        .map_err(|_| "invalid reference particle count")?;
+    let stride = args[9]
+        .parse::<usize>()
+        .map_err(|_| "invalid Train stride")?;
+    let output = std::path::Path::new(&args[10]);
+    if output.exists() {
+        return Err(format!("output already exists: {}", output.display()));
+    }
+    let model = HierarchicalTrainer::load_checkpoint(&args[2]).map_err(|e| e.to_string())?;
+    let dataset = BehaviourParquetDataset::open(&args[3]).map_err(|e| e.to_string())?;
+    let partitions = load_verified_partitions(&dataset, &args[4])?;
+    let chronology =
+        VerifiedHandChronology::read(&args[5], &dataset, &partitions).map_err(|e| e.to_string())?;
+    let report = model
+        .diagnose_z0_conservative_joint_sobol(
+            &dataset,
+            &partitions,
+            &chronology,
+            &parent,
+            &previous,
+            gain,
+            rate,
+            reference,
+            stride,
+            &mut replay_provider(&dataset),
+        )
+        .map_err(|e| e.to_string())?;
+    commit_new_json(output, &report)?;
+    println!("{}", report["sobol_diagnostic"]);
+    println!("output={}", output.display());
+    Ok(())
+}
+
 fn train_z0_conservative_joint_mirror_cli(args: &[String]) -> Result<(), String> {
     use lechiffre::datasets::behaviour_parquet_loader::{
         HierarchicalTrainer, VerifiedHandChronology,
@@ -1954,6 +2008,9 @@ async fn main() {
             | "--diagnose-z0-conservative-joint-mirror" => {
                 Some(train_z0_conservative_joint_mirror_cli(&args))
             }
+            "--diagnose-z0-conservative-joint-sobol" => {
+                Some(diagnose_z0_conservative_joint_sobol_cli(&args))
+            }
             "--diagnose-z0-conservative-joint-capacity" => {
                 Some(diagnose_z0_conservative_joint_capacity_cli(&args))
             }
@@ -2096,6 +2153,13 @@ mod hierarchical_cli_tests {
 
     #[test]
     fn joint_mirror_requires_explicit_arguments() {
+        assert!(
+            diagnose_z0_conservative_joint_sobol_cli(&[
+                "lechiffre".into(),
+                "--diagnose-z0-conservative-joint-sobol".into()
+            ])
+            .is_err()
+        );
         for mode in [
             "--train-z0-conservative-joint-mirror",
             "--resume-z0-conservative-joint-mirror",
